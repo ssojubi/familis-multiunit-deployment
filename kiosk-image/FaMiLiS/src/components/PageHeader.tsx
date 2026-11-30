@@ -218,7 +218,7 @@ export function PageHeader({
     },
     {
       key: "participants",
-      label: "Taster Management",
+      label: "View Taster Profile",
       to: "/participants",
       visible: canSeeParticipants,
       icon: IconParticipants,

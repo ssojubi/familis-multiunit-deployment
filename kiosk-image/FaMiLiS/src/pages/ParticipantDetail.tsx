@@ -4,10 +4,7 @@ import { PageHeader, PageTitle } from "../components/PageHeader";
 import { ProfileCard } from "../components/analytics";
 import {
   FoodsTastedChips,
-  ParticipantDeleteDialog,
-  ParticipantFormModal,
   ParticipantSessionTable,
-  type ParticipantFormValues,
   type ParticipantSessionRow,
   type TastedFood,
 } from "../components/participants";
@@ -20,6 +17,8 @@ type Participant = {
   gender: string | null;
   dietaryRestrictions: string | null;
   createdAt: string | null;
+  email?: string | null;
+  userId?: number | null;
 };
 
 function formatGender(gender: string | null) {
@@ -45,15 +44,6 @@ export default function ParticipantDetail() {
   const [sessions, setSessions] = useState<ParticipantSessionRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
-
-  const [editOpen, setEditOpen] = useState(false);
-  const [formSaving, setFormSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deletePending, setDeletePending] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!Number.isFinite(participantId)) {
@@ -99,12 +89,6 @@ export default function ParticipantDetail() {
     return () => ac.abort();
   }, [participantId]);
 
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 2500);
-    return () => clearTimeout(t);
-  }, [toast]);
-
   const foodsTasted = useMemo<TastedFood[]>(() => {
     const byFoodId = new Map<number, TastedFood>();
     for (const session of sessions) {
@@ -130,91 +114,17 @@ export default function ParticipantDetail() {
     });
   };
 
-  const handleEditSubmit = async (values: ParticipantFormValues) => {
-    if (!participant) return;
-    const label = values.testerLabel.trim();
-    if (!label) {
-      setFormError("Taster label is required.");
-      return;
-    }
-
-    const age =
-      values.age.trim() === ""
-        ? null
-        : Number.isFinite(Number(values.age))
-          ? Math.round(Number(values.age))
-          : null;
-    if (values.age.trim() !== "" && age == null) {
-      setFormError("Age must be a number between 0 and 120.");
-      return;
-    }
-    if (age != null && (age < 0 || age > 120)) {
-      setFormError("Age must be between 0 and 120.");
-      return;
-    }
-
-    setFormSaving(true);
-    setFormError(null);
-    try {
-      const res = await apiFetch(`/api/participants/${participant.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          testerLabel: label,
-          age,
-          gender: values.gender || null,
-          dietaryRestrictions: values.dietaryRestrictions.trim() || null,
-        }),
-      });
-      const json = await res.json().catch(() => null);
-      if (!res.ok || !json?.ok || !json?.participant) {
-        throw new Error(json?.error || "Failed to update taster.");
-      }
-      setParticipant(json.participant as Participant);
-      setEditOpen(false);
-      setToast("Taster updated");
-    } catch (err: any) {
-      setFormError(err?.message || "Failed to update taster.");
-    } finally {
-      setFormSaving(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!participant) return;
-    setDeletePending(true);
-    setDeleteError(null);
-    try {
-      const res = await apiFetch(`/api/participants/${participant.id}`, { method: "DELETE" });
-      const json = await res.json().catch(() => null);
-      if (!res.ok || !json?.ok) {
-        throw new Error(json?.error || "Failed to delete taster.");
-      }
-      navigate("/participants", { replace: true });
-    } catch (err: any) {
-      setDeleteError(err?.message || "Failed to delete taster.");
-    } finally {
-      setDeletePending(false);
-    }
-  };
-
   return (
     <PageHeader
       variant="collapsed"
-      backLabel="Back to Tasters"
+      backLabel="Back to taster profiles"
       backTo="/participants"
     >
-      {toast ? (
-        <div className="fixed top-4 right-4 z-50 bg-green-600 text-white px-5 py-3 rounded-lg shadow-lg text-sm font-semibold">
-          {toast}
-        </div>
-      ) : null}
-
       <main className="px-6 py-8">
         <div className="max-w-5xl mx-auto">
           <PageTitle
             title={participant?.testerLabel ?? (loading ? "Loading…" : `Taster P-${participantId}`)}
-            subtitle="Taster profile and session history"
+            subtitle="Taster profile and session history. Account changes are made in Account Management."
             hideBack
           />
 
@@ -225,7 +135,10 @@ export default function ParticipantDetail() {
           ) : (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 flex-1">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 flex-1">
+                  <ProfileCard label="Name" value={participant.testerLabel ?? `P-${participant.id}`} />
+                  <ProfileCard label="Email" value={participant.email || "-"} />
+                  <ProfileCard label="User ID" value={participant.userId != null ? String(participant.userId) : "-"} />
                   <ProfileCard label="Age" value={participant.age != null ? String(participant.age) : "-"} />
                   <ProfileCard label="Gender" value={formatGender(participant.gender)} />
                   <ProfileCard label="Created" value={formatDate(participant.createdAt)} />
@@ -233,26 +146,6 @@ export default function ParticipantDetail() {
                   <ProfileCard label="Last Session" value={formatDate(lastSessionAt)} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFormError(null);
-                      setEditOpen(true);
-                    }}
-                    className="border border-gray-200 text-gray-700 hover:bg-gray-50 text-sm font-semibold px-4 py-2 rounded-md transition-colors whitespace-nowrap"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDeleteError(null);
-                      setDeleteOpen(true);
-                    }}
-                    className="border border-red-200 text-red-700 hover:bg-red-50 text-sm font-semibold px-4 py-2 rounded-md transition-colors whitespace-nowrap"
-                  >
-                    Delete
-                  </button>
                   <button
                     type="button"
                     onClick={handleStartNewSession}
@@ -264,7 +157,7 @@ export default function ParticipantDetail() {
               </div>
 
               <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5">
-                <h2 className="text-sm font-bold text-gray-900 mb-1">Dietary restrictions</h2>
+                <h2 className="text-sm font-bold text-gray-900 mb-1">Dietary information</h2>
                 <p className="text-sm text-gray-700 whitespace-pre-wrap">
                   {participant.dietaryRestrictions?.trim()
                     ? participant.dietaryRestrictions
@@ -282,7 +175,7 @@ export default function ParticipantDetail() {
 
               <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5">
                 <h2 className="text-sm font-bold text-gray-900 mb-1">Session History</h2>
-                <p className="text-xs text-gray-500 mb-4">Every tasting session for this taster.</p>
+                <p className="text-xs text-gray-500 mb-4">Every tasting session for this taster. Open a session to view or export its report.</p>
                 <ParticipantSessionTable
                   sessions={sessions}
                   onOpenSession={(sessionId) => navigate(`/session-detail?sessionId=${sessionId}`)}
@@ -293,39 +186,6 @@ export default function ParticipantDetail() {
         </div>
       </main>
 
-      {editOpen && participant ? (
-        <ParticipantFormModal
-          mode="edit"
-          initial={{
-            testerLabel: participant.testerLabel,
-            age: participant.age,
-            gender: participant.gender,
-            dietaryRestrictions: participant.dietaryRestrictions,
-          }}
-          saving={formSaving}
-          error={formError}
-          onClose={() => {
-            if (formSaving) return;
-            setEditOpen(false);
-            setFormError(null);
-          }}
-          onSubmit={(values) => void handleEditSubmit(values)}
-        />
-      ) : null}
-
-      {deleteOpen && participant ? (
-        <ParticipantDeleteDialog
-          label={participant.testerLabel ?? `P-${participant.id}`}
-          deleting={deletePending}
-          error={deleteError}
-          onClose={() => {
-            if (deletePending) return;
-            setDeleteOpen(false);
-            setDeleteError(null);
-          }}
-          onConfirm={() => void handleDelete()}
-        />
-      ) : null}
     </PageHeader>
   );
 }

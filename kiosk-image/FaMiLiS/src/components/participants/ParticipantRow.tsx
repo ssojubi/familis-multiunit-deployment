@@ -1,6 +1,9 @@
 export type ParticipantListItem = {
   id: number;
   testerLabel: string | null;
+  email?: string | null;
+  /** The linked account's user ID (matched by email); null for profiles without an account. */
+  userId?: number | null;
   age: number | null;
   gender: string | null;
   dietaryRestrictions?: string | null;
@@ -23,16 +26,13 @@ function formatDate(iso: string | null | undefined) {
   return d.toLocaleDateString();
 }
 
+/** View Taster Profile: read-only row. Account changes are made in Account Management. */
 export function ParticipantRow({
   participant,
   onOpen,
-  onEdit,
-  onDelete,
 }: {
   participant: ParticipantListItem;
   onOpen: () => void;
-  onEdit: () => void;
-  onDelete: () => void;
 }) {
   const sessionCount = participant.sessionCount ?? 0;
   const lastFoodName = participant.lastFoodName?.trim() || null;
@@ -43,19 +43,22 @@ export function ParticipantRow({
         <button
           type="button"
           onClick={onOpen}
-          className="text-sm font-semibold text-gray-900 hover:text-[#e8174a] transition-colors"
+          className="text-sm font-semibold text-gray-900 hover:text-[#e8174a] transition-colors text-left"
         >
           {participant.testerLabel ?? `P-${participant.id}`}
         </button>
+      </td>
+      <td className="px-4 py-2.5 text-sm text-gray-600 max-w-[16rem]">
+        <span className="block truncate" title={participant.email ?? undefined}>{participant.email || "—"}</span>
+      </td>
+      <td className="px-4 py-2.5 text-sm text-gray-600 whitespace-nowrap w-20">
+        {participant.userId ?? "—"}
       </td>
       <td className="px-4 py-2.5 text-sm text-gray-600 whitespace-nowrap w-16">
         {participant.age ?? "-"}
       </td>
       <td className="px-4 py-2.5 text-sm text-gray-600 whitespace-nowrap w-24">
         {formatGender(participant.gender)}
-      </td>
-      <td className="px-4 py-2.5 text-sm text-gray-600 whitespace-nowrap w-28">
-        {formatDate(participant.createdAt)}
       </td>
       <td className="px-4 py-2.5 text-sm text-gray-600 whitespace-nowrap w-20">
         {sessionCount}
@@ -68,30 +71,14 @@ export function ParticipantRow({
           {lastFoodName ?? "-"}
         </span>
       </td>
-      <td className="px-4 py-2.5 w-[1%] whitespace-nowrap">
-        <div className="flex items-center justify-end gap-2.5">
-          <button
-            type="button"
-            onClick={onOpen}
-            className="text-sm font-semibold text-[#e8174a] hover:text-[#c9143f] transition-colors whitespace-nowrap"
-          >
-            View
-          </button>
-          <button
-            type="button"
-            onClick={onEdit}
-            className="text-sm font-semibold text-gray-600 hover:text-gray-900 transition-colors whitespace-nowrap"
-          >
-            Edit
-          </button>
-          <button
-            type="button"
-            onClick={onDelete}
-            className="text-sm font-semibold text-red-600 hover:text-red-700 transition-colors whitespace-nowrap"
-          >
-            Delete
-          </button>
-        </div>
+      <td className="px-4 py-2.5 w-[1%] whitespace-nowrap text-right">
+        <button
+          type="button"
+          onClick={onOpen}
+          className="text-sm font-semibold text-[#e8174a] hover:text-[#c9143f] transition-colors whitespace-nowrap"
+        >
+          View profile
+        </button>
       </td>
     </tr>
   );

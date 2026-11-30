@@ -16,7 +16,7 @@ import { FAMILIS_USER_KEY } from "../RequireAuth";
 
 const SORT_STORAGE_KEY = "familis.adminUsers.sort";
 
-type SortKey = "username" | "email" | "role" | "createdAt" | "isActive";
+type SortKey = "email" | "role" | "createdAt" | "isActive";
 type SortDir = "asc" | "desc";
 type RoleFilter = "" | UserListItem["role"];
 
@@ -42,17 +42,17 @@ function getStoredUserId(): number | null {
 function readStoredSort(): { key: SortKey; dir: SortDir } {
   try {
     const raw = localStorage.getItem(SORT_STORAGE_KEY);
-    if (!raw) return { key: "username", dir: "asc" };
+    if (!raw) return { key: "email", dir: "asc" };
     const parsed = JSON.parse(raw) as { key?: string; dir?: string };
     const key = (
-      ["username", "email", "role", "createdAt", "isActive"] as SortKey[]
+      ["email", "role", "createdAt", "isActive"] as SortKey[]
     ).includes(parsed.key as SortKey)
       ? (parsed.key as SortKey)
-      : "username";
+      : "email";
     const dir = parsed.dir === "desc" ? "desc" : "asc";
     return { key, dir };
   } catch {
-    return { key: "username", dir: "asc" };
+    return { key: "email", dir: "asc" };
   }
 }
 
@@ -178,7 +178,6 @@ export default function AdminUsers() {
     if (q) {
       list = list.filter(
         (u) =>
-          u.username.toLowerCase().includes(q) ||
           u.email.toLowerCase().includes(q) ||
           u.role.toLowerCase().includes(q) ||
           roleLabel(u.role).toLowerCase().includes(q) ||
@@ -191,9 +190,6 @@ export default function AdminUsers() {
     return [...list].sort((a, b) => {
       let cmp = 0;
       switch (sortKey) {
-        case "username":
-          cmp = a.username.localeCompare(b.username, undefined, { sensitivity: "base" });
-          break;
         case "email":
           cmp = a.email.localeCompare(b.email, undefined, { sensitivity: "base" });
           break;
@@ -234,17 +230,25 @@ export default function AdminUsers() {
   };
 
   const handleFormSubmit = async (values: UserFormValues) => {
-    const username = values.username.trim();
     const email = values.email.trim();
-    if (!username || !email) {
-      setFormError("Username and email are required.");
+    if (!email) {
+      setFormError("Email is required.");
       return;
     }
+    const isTaster = (formMode === "edit" ? editing?.role : values.role) === "tester";
+    const ageText = values.age.trim();
+    if (isTaster && ageText !== "" && !(Number.isInteger(Number(ageText)) && Number(ageText) >= 0 && Number(ageText) <= 120)) {
+      setFormError("Age must be a whole number between 0 and 120.");
+      return;
+    }
+    const profile = isTaster
+      ? { age: ageText === "" ? null : Number(ageText), gender: values.gender || null, dietaryRestrictions: values.dietaryRestrictions.trim() || null }
+      : {};
     if (formMode === "create" && values.password.length < 6) {
       setFormError("Password must be at least 6 characters.");
       return;
     }
-    if (values.role === "tester" && !values.contactNumber.trim()) {
+    if (isTaster && !values.contactNumber.trim()) {
       setFormError("Phone number is required for taster accounts.");
       return;
     }
@@ -257,30 +261,30 @@ export default function AdminUsers() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            username,
             email,
             password: values.password,
             role: values.role,
             contactNumber: values.contactNumber,
             gcashNumber: values.gcashNumber,
+            ...profile,
           }),
         });
         const json = await res.json().catch(() => null);
         if (!res.ok || !json?.ok) {
           throw new Error(json?.error || "Failed to add user.");
         }
-        setToast("User added");
+        setToast(`Account created for ${email}`);
       } else if (formMode === "edit" && editing) {
         const res = await apiFetch(`/api/users/${editing.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, email, contactNumber: values.contactNumber, gcashNumber: values.gcashNumber }),
+          body: JSON.stringify({ email, contactNumber: values.contactNumber, gcashNumber: values.gcashNumber, ...profile }),
         });
         const json = await res.json().catch(() => null);
         if (!res.ok || !json?.ok) {
           throw new Error(json?.error || "Failed to update user.");
         }
-        setToast("User updated");
+        setToast(`Saved changes to ${email}`);
       }
 
       setFormMode(null);
@@ -331,7 +335,7 @@ export default function AdminUsers() {
       if (!res.ok || !json?.ok) {
         throw new Error(json?.error || "Failed to reset access.");
       }
-      const name = passwordTarget.username;
+      const name = passwordTarget.email;
       setPasswordTarget(null);
       setToast(
         json.revoked
@@ -356,7 +360,7 @@ export default function AdminUsers() {
       if (!res.ok || !json?.ok) {
         throw new Error(json?.error || "Failed to delete user.");
       }
-      const name = deleteTarget.username;
+      const name = deleteTarget.email;
       setDeleteTarget(null);
       setToast(`Deleted ${name}.${json.notified ? " Live session was signed out." : ""}`);
       await loadUsers();
@@ -402,8 +406,8 @@ export default function AdminUsers() {
       <main className="px-6 py-8">
         <div className="max-w-6xl mx-auto">
           <PageTitle
-            title="Users"
-            subtitle="Manage Admin, Operator, and Taster accounts. Their details, roles and passwords can be changed here."
+            title="Account Management"
+            subtitle="Create and manage Admin, Operator, and Taster accounts. Each account is identified by its email; taster profiles (age, gender, dietary information) are kept here too."
             hideBack
           />
 
@@ -414,7 +418,7 @@ export default function AdminUsers() {
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search by username, email, or role…"
+                  placeholder="Search by email or role…"
                   className="w-full max-w-sm border border-gray-200 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#e8174a]/30 bg-white"
                 />
                 <select
@@ -432,7 +436,7 @@ export default function AdminUsers() {
                 onClick={openCreate}
                 className="bg-[#e8174a] hover:bg-[#c9143f] text-white text-sm font-semibold px-4 py-2 rounded-md shadow-sm transition-colors whitespace-nowrap"
               >
-                Add user
+                Add account
               </button>
             </div>
 
@@ -443,19 +447,21 @@ export default function AdminUsers() {
             ) : filtered.length === 0 ? (
               <div className="text-center text-gray-500 text-sm py-10">
                 {users.length === 0
-                  ? "No users yet. Add an Admin, Operator, or Taster account."
-                  : "No users match your search."}
+                  ? "No accounts yet. Add an Admin, Operator, or Taster account."
+                  : "No accounts match your search."}
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="min-w-[900px] w-full text-left">
+                <table className="min-w-[1180px] w-full text-left">
                   <thead>
                     <tr className="text-xs text-gray-500 bg-gray-50">
-                      <SortHeader label="Username" column="username" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                       <SortHeader label="Email" column="email" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                       <th className="px-4 py-3 font-semibold">Phone</th>
                       <th className="px-4 py-3 font-semibold">GCash</th>
                       <SortHeader label="Role" column="role" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                      <th className="px-4 py-3 font-semibold">Age</th>
+                      <th className="px-4 py-3 font-semibold">Gender</th>
+                      <th className="px-4 py-3 font-semibold">Dietary information</th>
                       <SortHeader label="Created" column="createdAt" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                       <th className="px-4 py-3 font-semibold">Last login</th>
                       <SortHeader label="Status" column="isActive" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
@@ -500,7 +506,15 @@ export default function AdminUsers() {
           mode={formMode}
           initial={
             formMode === "edit" && editing
-              ? { username: editing.username, email: editing.email, contactNumber: editing.contactNumber, gcashNumber: editing.gcashNumber }
+              ? {
+                  email: editing.email,
+                  role: editing.role,
+                  contactNumber: editing.contactNumber,
+                  gcashNumber: editing.gcashNumber,
+                  age: editing.age,
+                  gender: editing.gender,
+                  dietaryRestrictions: editing.dietaryRestrictions,
+                }
               : null
           }
           saving={formSaving}
@@ -513,7 +527,7 @@ export default function AdminUsers() {
 
       {roleTarget ? (
         <UserRoleDialog
-          username={roleTarget.username}
+          username={roleTarget.email}
           currentRole={roleTarget.role}
           isSelf={selfId != null && selfId === roleTarget.id}
           saving={roleSaving}
@@ -530,7 +544,7 @@ export default function AdminUsers() {
 
       {passwordTarget ? (
         <UserPasswordModal
-          username={passwordTarget.username}
+          username={passwordTarget.email}
           isSelf={selfId != null && selfId === passwordTarget.id}
           saving={passwordSaving}
           error={passwordError}
@@ -545,7 +559,7 @@ export default function AdminUsers() {
 
       {deleteTarget ? (
         <UserDeleteDialog
-          username={deleteTarget.username}
+          username={deleteTarget.email}
           role={deleteTarget.role}
           pending={deletePending}
           error={deleteError}
@@ -560,7 +574,7 @@ export default function AdminUsers() {
 
       {activeTarget ? (
         <UserDeactivateDialog
-          username={activeTarget.username}
+          username={activeTarget.email}
           deactivate={activeTarget.isActive}
           pending={activePending}
           error={activeError}
