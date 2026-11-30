@@ -5,6 +5,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { initDb } from "./init.js";
 import { evaluateAccess, wouldLeaveNoAdmin } from "./accessControl.js";
+import { isValidEmail, normalizeEmail, parseProfileInput, usernameFromEmail } from "./accountProfile.js";
 import multer from "multer";
 import { mkdir, readFile } from "fs/promises";
 import path from "path";
@@ -393,6 +394,36 @@ const testerLastFrameAt = new Map();
 
 function testerSockets(userId) {
   return [...io.sockets.sockets.values()].filter((s) => Number(s.data?.auth?.id) === Number(userId));
+}
+
+// Creates or updates the taster profile (participants row) that belongs to an account. The link is the
+// email address, like everywhere else (session start, taster list), never the name: names derived from
+// emails are not unique. `profile` keys that are absent are left unchanged.
+async function syncTasterProfile(db, { email, previousEmail = null, name = null, previousName = null, profile = {}, contactNumber, gcashNumber }) {
+  const lookupEmail = previousEmail || email;
+  const [[existing]] = await db.query(
+    "SELECT participant_id, name FROM participants WHERE email IS NOT NULL AND LOWER(email) = LOWER(?) ORDER BY participant_id LIMIT 1",
+    [lookupEmail],
+  );
+  if (!existing) {
+    const [result] = await db.query(
+      "INSERT INTO participants (name, email, age, gender, dietary_restrictions, contact_number, gcash_number) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [name || usernameFromEmail(email), email, profile.age ?? null, profile.gender ?? null, profile.dietaryRestrictions ?? null, contactNumber ?? null, gcashNumber ?? null],
+    );
+    return Number(result.insertId);
+  }
+  const sets = ["email = ?"];
+  const values = [email];
+  // Keep a custom profile name; only follow the account when the name was the derived one.
+  if (name && (existing.name == null || existing.name === previousName)) { sets.push("name = ?"); values.push(name); }
+  if ("age" in profile) { sets.push("age = ?"); values.push(profile.age); }
+  if ("gender" in profile) { sets.push("gender = ?"); values.push(profile.gender); }
+  if ("dietaryRestrictions" in profile) { sets.push("dietary_restrictions = ?"); values.push(profile.dietaryRestrictions); }
+  if (contactNumber !== undefined) { sets.push("contact_number = ?"); values.push(contactNumber); }
+  if (gcashNumber !== undefined) { sets.push("gcash_number = ?"); values.push(gcashNumber); }
+  values.push(Number(existing.participant_id));
+  await db.query(`UPDATE participants SET ${sets.join(", ")} WHERE participant_id = ?`, values);
+  return Number(existing.participant_id);
 }
 
 // Ends every live session of a tester as incomplete (same state a manual stop leaves) and records
@@ -1166,13 +1197,24 @@ async function start() {
   // keep the deployment's cookie authentication and MySQL pool intact.
   app.get("/api/users", requireAuth, requireAdmin, async (_req, res) => {
     try {
+      // Taster profile fields come from the participants row linked by email (first one if duplicated).
       const [rows] = await pool.query(
-        "SELECT user_id, username, email, contact_number, gcash_number, role, is_active, created_at, last_login, kiosk_enabled, camera_enabled FROM users ORDER BY user_id DESC",
+        `SELECT u.user_id, u.username, u.email, u.contact_number, u.gcash_number, u.role, u.is_active, u.created_at, u.last_login,
+                u.kiosk_enabled, u.camera_enabled, p.participant_id, p.age, p.gender, p.dietary_restrictions
+         FROM users u
+         LEFT JOIN (
+           SELECT LOWER(email) AS email_key, MIN(participant_id) AS participant_id
+           FROM participants WHERE email IS NOT NULL GROUP BY LOWER(email)
+         ) pm ON pm.email_key = LOWER(u.email)
+         LEFT JOIN participants p ON p.participant_id = pm.participant_id
+         ORDER BY u.user_id DESC`,
       );
       return res.json({ ok: true, users: rows.map((user) => ({
         id: Number(user.user_id), username: user.username, email: user.email, contactNumber: user.contact_number ?? null, gcashNumber: user.gcash_number ?? null,
         role: user.role, isActive: Boolean(user.is_active), createdAt: toIsoOrNull(user.created_at), lastLogin: toIsoOrNull(user.last_login),
         kioskEnabled: Boolean(user.kiosk_enabled), cameraEnabled: Boolean(user.camera_enabled),
+        participantId: user.participant_id == null ? null : Number(user.participant_id),
+        age: user.age == null ? null : Number(user.age), gender: user.gender ?? null, dietaryRestrictions: user.dietary_restrictions ?? null,
       })) });
     } catch (err) {
       console.error("GET /api/users error:", err);
@@ -1285,28 +1327,43 @@ async function start() {
     } catch (err) { console.error("Save preferences failed:", err); return res.status(500).json({ok:false,error:"Could not save preferences."}); }
   });
 
+  // Account Management: create an account. The email is the identifier; the internal username is
+  // derived from it. Taster accounts also get their profile (age, gender, dietary information).
   app.post("/api/users", requireAuth, requireAdmin, async (req, res) => {
-    const username = String(req.body?.username || "").trim();
-    const email = String(req.body?.email || "").trim().toLowerCase();
+    const email = normalizeEmail(req.body?.email);
+    const username = usernameFromEmail(email);
     const password = String(req.body?.password || "");
     const role = String(req.body?.role || "tester");
     const allowedRoles = [...BASE_USER_ROLES, ...(await readPreferences()).additionalRoles];
-    if (!username || !email || password.length < 6 || !allowedRoles.includes(role)) {
-      return res.status(400).json({ ok: false, error: "Username, email, password (6+ characters), and a valid role are required." });
+    if (!email || password.length < 6 || !allowedRoles.includes(role)) {
+      return res.status(400).json({ ok: false, error: "Email, password (6+ characters), and a valid role are required." });
     }
-    try {
+    if (!isValidEmail(email)) return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
+    const parsed = parseProfileInput(req.body);
+    if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error });
     const contactNumber = String(req.body?.contactNumber ?? "").trim() || null;
     const gcashNumber = String(req.body?.gcashNumber ?? "").trim() || null;
     if (role === "tester" && !contactNumber) return res.status(400).json({ ok: false, error: "Phone number is required for taster accounts." });
-    const [result] = await pool.query(
+    let connection;
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+      const [result] = await connection.query(
         "INSERT INTO users (username, email, contact_number, gcash_number, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)",
         [username, email, contactNumber, gcashNumber, await bcrypt.hash(password, 10), role],
       );
-      return res.status(201).json({ ok: true, user: { id: Number(result.insertId), username, email, contactNumber, gcashNumber, role, isActive: true } });
+      if (role === "tester") {
+        await syncTasterProfile(connection, { email, name: username, profile: parsed.profile, contactNumber, gcashNumber });
+      }
+      await connection.commit();
+      return res.status(201).json({ ok: true, user: { id: Number(result.insertId), username, email, contactNumber, gcashNumber, role, isActive: true, ...(role === "tester" ? parsed.profile : {}) } });
     } catch (err) {
-      if (err?.code === "ER_DUP_ENTRY") return res.status(409).json({ ok: false, error: "That email is already in use." });
+      if (connection) await connection.rollback().catch(() => {});
+      if (err?.code === "ER_DUP_ENTRY") return res.status(409).json({ ok: false, error: "An account with that email already exists." });
       console.error("POST /api/users error:", err);
       return res.status(500).json({ ok: false, error: "Server error." });
+    } finally {
+      connection?.release();
     }
   });
 
@@ -1315,14 +1372,19 @@ async function start() {
     if (!Number.isFinite(userId)) return res.status(400).json({ ok: false, error: "Invalid user id." });
     const fields = [];
     const values = [];
-    if (req.body?.username != null) { fields.push("username = ?"); values.push(String(req.body.username).trim()); }
-    if (req.body?.email != null) { fields.push("email = ?"); values.push(String(req.body.email).trim().toLowerCase()); }
-    if (req.body?.contactNumber !== undefined) { fields.push("contact_number = ?"); values.push(String(req.body.contactNumber || "").trim() || null); }
-    if (req.body?.gcashNumber !== undefined) { fields.push("gcash_number = ?"); values.push(String(req.body.gcashNumber || "").trim() || null); }
+    const nextEmail = req.body?.email != null ? normalizeEmail(req.body.email) : null;
+    if (nextEmail !== null && !isValidEmail(nextEmail)) return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
+    const parsedProfile = parseProfileInput(req.body);
+    if (!parsedProfile.ok) return res.status(400).json({ ok: false, error: parsedProfile.error });
+    const profileChanged = Object.keys(parsedProfile.profile).length > 0;
+    const contactNumber = req.body?.contactNumber !== undefined ? String(req.body.contactNumber || "").trim() || null : undefined;
+    const gcashNumber = req.body?.gcashNumber !== undefined ? String(req.body.gcashNumber || "").trim() || null : undefined;
+    if (contactNumber !== undefined) { fields.push("contact_number = ?"); values.push(contactNumber); }
+    if (gcashNumber !== undefined) { fields.push("gcash_number = ?"); values.push(gcashNumber); }
     if (req.body?.password != null) { fields.push("password_hash = ?"); values.push(await bcrypt.hash(String(req.body.password), 10)); }
     if (req.body?.role != null && [...BASE_USER_ROLES, ...(await readPreferences()).additionalRoles].includes(req.body.role)) { fields.push("role = ?"); values.push(req.body.role); }
     if (req.body?.isActive != null) { fields.push("is_active = ?"); values.push(req.body.isActive ? 1 : 0); }
-    if (!fields.length) return res.status(400).json({ ok: false, error: "No valid changes supplied." });
+    if (!fields.length && nextEmail === null && !profileChanged) return res.status(400).json({ ok: false, error: "No valid changes supplied." });
     const passwordIdx = fields.indexOf("password_hash = ?");
     const roleIdx = fields.indexOf("role = ?");
     const activeIdx = fields.indexOf("is_active = ?");
@@ -1330,8 +1392,14 @@ async function start() {
       return res.status(400).json({ ok: false, error: "Password must be at least 6 characters." });
     }
     try {
-      const [[target]] = await pool.query("SELECT role, is_active FROM users WHERE user_id = ?", [userId]);
+      const [[target]] = await pool.query("SELECT role, is_active, email, username FROM users WHERE user_id = ?", [userId]);
       if (!target) return res.status(404).json({ ok: false, error: "User not found." });
+      // The email is the identifier; the internal username follows it, but only when the email changes.
+      const emailChanged = nextEmail !== null && nextEmail !== normalizeEmail(target.email);
+      if (emailChanged) {
+        fields.push("email = ?", "username = ?");
+        values.push(nextEmail, usernameFromEmail(nextEmail));
+      }
       const isSelf = userId === Number(req.auth.id);
       const targetActive = Boolean(target.is_active);
       const newRole = roleIdx >= 0 ? values[roleIdx] : target.role;
@@ -1347,9 +1415,26 @@ async function start() {
       }
       const revoke = !isSelf && (passwordIdx >= 0 || newRole !== target.role || !newActive);
       if (revoke) fields.push("access_revoked_at = NOW()");
-      values.push(userId);
-      const [result] = await pool.query(`UPDATE users SET ${fields.join(", ")} WHERE user_id = ?`, values);
-      if (!result.affectedRows) return res.status(404).json({ ok: false, error: "User not found." });
+      if (fields.length) {
+        const [result] = await pool.query(`UPDATE users SET ${fields.join(", ")} WHERE user_id = ?`, [...values, userId]);
+        if (!result.affectedRows) return res.status(404).json({ ok: false, error: "User not found." });
+      }
+      const finalEmail = emailChanged ? nextEmail : normalizeEmail(target.email);
+      if (newRole === "tester") {
+        // Taster accounts keep one profile, linked by email, with age, gender and dietary information.
+        await syncTasterProfile(pool, {
+          email: finalEmail,
+          previousEmail: emailChanged ? target.email : null,
+          name: emailChanged ? usernameFromEmail(nextEmail) : null,
+          previousName: target.username,
+          profile: parsedProfile.profile,
+          contactNumber,
+          gcashNumber,
+        });
+      } else if (emailChanged) {
+        // Keep any existing profile (for example from an earlier taster role) linked to the account.
+        await pool.query("UPDATE participants SET email = ? WHERE email IS NOT NULL AND LOWER(email) = LOWER(?)", [nextEmail, target.email]);
+      }
       invalidateAccessCache(userId);
       const notified = revoke ? disconnectUserSockets(userId, "revoked") > 0 : false;
       return res.json({ ok: true, revoked: revoke, notified });
@@ -1493,32 +1578,23 @@ async function start() {
     }
   });
 
+  // Registration step 1: the email is the account identifier, so only it has to be unique.
   app.post("/api/signup/check", async (req, res) => {
-    const rawUsername = req.body?.username ?? req.body?.name ?? req.body?.displayName;
-    const rawEmail = req.body?.email;
-
-    const username = typeof rawUsername === "string" ? rawUsername.trim() : "";
-    const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-
-    if (!username || !email) {
-      return res.status(400).json({ ok: false, error: "Name and email are required." });
+    const email = normalizeEmail(req.body?.email);
+    if (!email) {
+      return res.status(400).json({ ok: false, error: "Email is required." });
+    }
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
     }
 
     try {
-      const [rows] = await pool.query(
-        `
-        SELECT user_id
-        FROM users
-        WHERE LOWER(email) = ? OR LOWER(username) = ?
-        LIMIT 1
-      `,
-        [email, username.toLowerCase()],
-      );
+      const [rows] = await pool.query("SELECT user_id FROM users WHERE LOWER(email) = ? LIMIT 1", [email]);
 
       if (rows.length > 0) {
         return res.status(409).json({
           ok: false,
-          error: "An account with that email or name already exists.",
+          error: "An account with that email already exists.",
         });
       }
 
@@ -1639,30 +1715,26 @@ async function start() {
     };
   }
 
+  // Registration: creates a taster account identified by email (no email confirmation in the demo;
+  // placeholder addresses are fine). The internal username is derived from the email.
   app.post("/api/signup", async (req, res) => {
-    const rawUsername =
-      req.body?.username ?? req.body?.name ?? req.body?.displayName;
     const rawEmail = req.body?.email;
     const rawPassword = req.body?.password;
-    const rawAge = req.body?.age;
-    const rawGender = req.body?.gender;
     const rawContactNumber = req.body?.contactNumber ?? req.body?.contact_number;
     const rawGcashNumber = req.body?.gcashNumber ?? req.body?.gcash_number;
 
-    const username =
-      typeof rawUsername === "string" ? rawUsername.trim() : "";
-    const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+    const email = normalizeEmail(rawEmail);
+    const username = usernameFromEmail(email);
     const password =
       typeof rawPassword === "string" ? rawPassword : "";
-    const age =
-      rawAge == null || rawAge === ""
-        ? null
-        : Number.isFinite(Number(rawAge))
-        ? Math.round(Number(rawAge))
-        : null;
-    const allowedGenders = new Set(["male", "female", "other"]);
-    const gender =
-      rawGender == null || rawGender === "" ? null : String(rawGender).trim();
+    const parsedProfile = parseProfileInput({
+      age: req.body?.age ?? null,
+      gender: req.body?.gender ?? null,
+      dietaryRestrictions: req.body?.dietaryRestrictions ?? null,
+    });
+    if (!parsedProfile.ok) {
+      return res.status(400).json({ ok: false, error: parsedProfile.error });
+    }
     const contactNumber =
       rawContactNumber == null || rawContactNumber === ""
         ? null
@@ -1673,17 +1745,11 @@ async function start() {
         ? null
         : String(rawGcashNumber).trim();
 
-    if (!username || !email || !password) {
+    if (!email || !password) {
       return res.status(400).json({
         ok: false,
-        error: "Name, email, and password are required.",
+        error: "Email and password are required.",
       });
-    }
-
-    if (username.length > 50) {
-      return res
-        .status(400)
-        .json({ ok: false, error: "Name must be 50 characters or less." });
     }
 
     if (email.length > 255) {
@@ -1706,33 +1772,20 @@ async function start() {
       });
     }
 
-    if (age != null && (age < 0 || age > 120)) {
-      return res.status(400).json({ ok: false, error: "Age must be between 0 and 120." });
-    }
-
-    if (gender != null && !allowedGenders.has(gender)) {
-      return res.status(400).json({ ok: false, error: "Gender must be male, female, or other." });
-    }
-
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
 
       const [existingRows] = await connection.query(
-        `
-        SELECT user_id
-        FROM users
-        WHERE LOWER(email) = ? OR LOWER(username) = ?
-        LIMIT 1
-      `,
-        [email, username.toLowerCase()],
+        "SELECT user_id FROM users WHERE LOWER(email) = ? LIMIT 1",
+        [email],
       );
 
       if (existingRows.length > 0) {
         await connection.rollback();
         return res.status(409).json({
           ok: false,
-          error: "An account with that email or name already exists.",
+          error: "An account with that email already exists.",
         });
       }
 
@@ -1745,14 +1798,14 @@ async function start() {
         [username, email, contactNumber, gcashNumber, passwordHash],
       );
 
-      const participantResult = await upsertParticipantRecord(connection, {
-        name: username,
+      const participantId = await syncTasterProfile(connection, {
         email,
-        age,
-        gender,
+        name: username,
+        profile: parsedProfile.profile,
         contactNumber,
         gcashNumber,
       });
+      const participantResult = { participant: { id: participantId, name: username, email, ...parsedProfile.profile } };
 
       const [rows] = await connection.query(
         `
@@ -1926,7 +1979,10 @@ async function start() {
         const canReadFoodsForStats = routePath === "/foods" && req.method === "GET" && preferences.roleTabAccess?.[req.auth.role]?.includes("stats");
         const canManageFoodSessions = routePath.startsWith("/testing-rooms") && preferences.roleTabAccess?.[req.auth.role]?.includes("food");
         const canReadMonitorFrames = /^\/sessions\/\d+\/(latest-frame|status)$/.test(routePath) && req.method === "GET" && preferences.roleTabAccess?.[req.auth.role]?.includes("monitor");
-        if (!hasTab && !canReadFoodsForStats && !canManageFoodSessions && !canReadMonitorFrames) {
+        // View Taster Profile: opening a session from a taster's history and generating its report
+        // only needs taster profile access, not the Statistics tab.
+        const canReadTasterHistory = /^\/sessions\/\d+\/(details|export)$/.test(routePath) && req.method === "GET" && preferences.roleTabAccess?.[req.auth.role]?.includes("participants");
+        if (!hasTab && !canReadFoodsForStats && !canManageFoodSessions && !canReadMonitorFrames && !canReadTasterHistory) {
           return res.status(403).json({ ok: false, error: "Your role does not have access to this tab." });
         }
       } catch (err) {
@@ -1991,7 +2047,8 @@ async function start() {
           COUNT(s.session_id) AS session_count,
           MAX(s.start_time) AS last_session_at,
           SUBSTRING_INDEX(GROUP_CONCAT(fp.name ORDER BY s.start_time DESC), ',', 1) AS last_food_name,
-          COUNT(DISTINCT s.food_id) AS foods_tasted_count
+          COUNT(DISTINCT s.food_id) AS foods_tasted_count,
+          (SELECT MIN(u.user_id) FROM users u WHERE p.email IS NOT NULL AND LOWER(u.email) = LOWER(p.email)) AS user_id
         FROM participants p
         LEFT JOIN sessions s ON s.participant_id = p.participant_id
         LEFT JOIN food_products fp ON fp.food_id = s.food_id
@@ -2018,6 +2075,7 @@ async function start() {
           lastSessionAt: toIsoOrNull(r.last_session_at),
           lastFoodName: r.last_food_name == null ? null : String(r.last_food_name),
           foodsTastedCount: Number(r.foods_tasted_count ?? 0),
+          userId: r.user_id == null ? null : Number(r.user_id),
         })),
       });
     } catch (err) {
@@ -2304,7 +2362,8 @@ async function start() {
     if (!Number.isFinite(id)) return res.status(400).json({ ok: false, error: "Invalid id." });
     try {
       const [[row]] = await pool.query(
-        `SELECT p.participant_id, COALESCE(p.tester_label, p.name) AS tester_label, p.age, p.gender, p.dietary_restrictions, p.created_at,
+        `SELECT p.participant_id, COALESCE(p.tester_label, p.name) AS tester_label, p.email, p.age, p.gender, p.dietary_restrictions, p.created_at,
+                (SELECT MIN(u.user_id) FROM users u WHERE p.email IS NOT NULL AND LOWER(u.email) = LOWER(p.email)) AS user_id,
                 COUNT(s.session_id) AS session_count, MAX(s.start_time) AS last_session_at
          FROM participants p LEFT JOIN sessions s ON s.participant_id = p.participant_id
          WHERE p.participant_id = ? GROUP BY p.participant_id`, [id],
@@ -2315,6 +2374,7 @@ async function start() {
         age: row.age == null ? null : Number(row.age), gender: row.gender == null ? null : String(row.gender),
         dietaryRestrictions: row.dietary_restrictions == null ? null : String(row.dietary_restrictions),
         createdAt: toIsoOrNull(row.created_at),
+        email: row.email == null ? null : String(row.email), userId: row.user_id == null ? null : Number(row.user_id),
       }, sessionCount: Number(row.session_count ?? 0), lastSessionAt: toIsoOrNull(row.last_session_at) });
     } catch (err) {
       console.error("GET /api/participants/:id error:", err);

@@ -12,7 +12,17 @@ export type UserListItem = {
   isActive: boolean;
   kioskEnabled?: boolean;
   cameraEnabled?: boolean;
+  /** Taster profile fields (from the profile linked by email); null for other roles. */
+  participantId?: number | null;
+  age?: number | null;
+  gender?: string | null;
+  dietaryRestrictions?: string | null;
 };
+
+function formatGender(gender: string | null | undefined) {
+  if (!gender) return "—";
+  return gender[0].toUpperCase() + gender.slice(1);
+}
 
 function formatDate(iso: string | null) {
   if (!iso) return "-";
@@ -48,17 +58,23 @@ export function UserRow({
   return (
     <tr className="border-t border-gray-100 hover:bg-gray-50 transition-colors">
       <td className="px-4 py-3 text-sm font-semibold text-gray-900">
-        {user.username}
+        {user.email}
         {isSelf ? (
           <span className="ml-2 text-[10px] font-semibold uppercase tracking-wide text-gray-400">
             you
           </span>
         ) : null}
       </td>
-      <td className="px-4 py-3 text-sm text-gray-600">{user.email}</td>
       <td className="px-4 py-3 text-sm text-gray-600">{user.role === "tester" ? user.contactNumber || "—" : "—"}</td>
       <td className="px-4 py-3 text-sm text-gray-600">{user.role === "tester" ? user.gcashNumber || "—" : "—"}</td>
       <td className="px-4 py-3 text-sm text-gray-600">{roleLabel(user.role)}</td>
+      <td className="px-4 py-3 text-sm text-gray-600">{user.role === "tester" && user.age != null ? user.age : "—"}</td>
+      <td className="px-4 py-3 text-sm text-gray-600">{user.role === "tester" ? formatGender(user.gender) : "—"}</td>
+      <td className="px-4 py-3 text-sm text-gray-600 max-w-[14rem]">
+        {user.role === "tester" && user.dietaryRestrictions ? (
+          <span className="line-clamp-2" title={user.dietaryRestrictions}>{user.dietaryRestrictions}</span>
+        ) : "—"}
+      </td>
       <td className="px-4 py-3 text-sm text-gray-600">{formatDate(user.createdAt)}</td>
       <td className="px-4 py-3 text-sm text-gray-600">{formatDateTime(user.lastLogin)}</td>
       <td className="px-4 py-3 text-sm">

@@ -4,34 +4,6 @@ import { useLocation, useNavigate } from "react-router-dom";
 import logo from "../assets/logo.png";
 import loginBg from "../assets/login-bg.png";
 
-function IconUser(props: { className?: string; size?: number }) {
-  const size = props.size ?? 20;
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      width={size}
-      height={size}
-      className={props.className}
-    >
-      <path
-        d="M20 20a8 8 0 1 0-16 0"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-      />
-      <circle
-        cx="12"
-        cy="8"
-        r="4"
-        stroke="currentColor"
-        strokeWidth="2"
-      />
-    </svg>
-  );
-}
-
 function IconMail(props: { className?: string; size?: number }) {
   const size = props.size ?? 20;
   return (
@@ -115,20 +87,20 @@ const STEPS = [
 export default function Signup() {
   const navigate = useNavigate();
   const location = useLocation();
-  const nameId = useId();
   const emailId = useId();
   const ageId = useId();
   const genderId = useId();
+  const dietaryId = useId();
   const contactNumberId = useId();
   const gcashNumberId = useId();
   const passwordId = useId();
   const confirmPasswordId = useId();
 
   const [step, setStep] = useState(0);
-  const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [age, setAge] = useState("");
   const [gender, setGender] = useState("");
+  const [dietaryRestrictions, setDietaryRestrictions] = useState("");
   const [contactNumber, setContactNumber] = useState("");
   const [gcashNumber, setGcashNumber] = useState("");
   const [gcashSameAsPhone, setGcashSameAsPhone] = useState(false);
@@ -140,10 +112,6 @@ export default function Signup() {
 
   const validateCurrentStep = () => {
     if (step === 0) {
-      if (!displayName.trim()) {
-        setError("Please enter your name.");
-        return false;
-      }
       if (!email.trim()) {
         setError("Please enter an email address.");
         return false;
@@ -185,7 +153,6 @@ export default function Signup() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          username: displayName.trim(),
           email: email.trim(),
         }),
       });
@@ -193,7 +160,7 @@ export default function Signup() {
       const data = await res.json().catch(() => null);
 
       if (!res.ok || !data?.ok) {
-        setError(data?.error || "An account with that email or name already exists.");
+        setError(data?.error || "An account with that email already exists.");
         return false;
       }
 
@@ -257,7 +224,7 @@ export default function Signup() {
       return;
     }
 
-    if (!displayName.trim() || !email.trim() || !password) {
+    if (!email.trim() || !password) {
       setError("Please complete the form before creating the account.");
       return;
     }
@@ -277,11 +244,11 @@ export default function Signup() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          username: displayName.trim(),
           email: email.trim(),
           password,
           age: ageValue,
           gender: gender || null,
+          dietaryRestrictions: dietaryRestrictions.trim() || null,
           contactNumber: contactNumber.trim() || null,
           gcashNumber: gcashSameAsPhone ? contactNumber.trim() : gcashNumber.trim() || null,
         }),
@@ -406,29 +373,6 @@ export default function Signup() {
               <>
                 <div className="mb-6">
                   <label
-                    htmlFor={nameId}
-                    className="text-black text-[18px] font-medium block mb-3"
-                    style={{ fontFamily: "'Roboto', sans-serif" }}
-                  >
-                    <span className="inline-flex items-center gap-3">
-                      <IconUser size={20} className="text-red-600" />
-                      Full Name
-                    </span>
-                  </label>
-                  <input
-                    id={nameId}
-                    type="text"
-                    autoComplete="name"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Enter your name"
-                    className="w-full h-[50px] px-7 border border-[#bfbfbf] rounded-[10px] text-[16px] text-black placeholder:text-[#bdb4b4] focus:outline-none focus:border-red-400"
-                    style={{ fontFamily: "'Albert Sans', sans-serif" }}
-                  />
-                </div>
-
-                <div className="mb-6">
-                  <label
                     htmlFor={emailId}
                     className="text-black text-[18px] font-medium block mb-3"
                     style={{ fontFamily: "'Roboto', sans-serif" }}
@@ -493,6 +437,26 @@ export default function Signup() {
                     <option value="female">Female</option>
                     <option value="other">Other</option>
                   </select>
+                </div>
+
+                <div className="mb-6">
+                  <label
+                    htmlFor={dietaryId}
+                    className="text-black text-[18px] font-medium block mb-3"
+                    style={{ fontFamily: "'Roboto', sans-serif" }}
+                  >
+                    Dietary Information
+                  </label>
+                  <textarea
+                    id={dietaryId}
+                    rows={2}
+                    maxLength={2000}
+                    value={dietaryRestrictions}
+                    onChange={(e) => setDietaryRestrictions(e.target.value)}
+                    placeholder="Optional: allergies, intolerances, or dietary notes"
+                    className="w-full px-7 py-3 border border-[#bfbfbf] rounded-[10px] text-[16px] text-black placeholder:text-[#bdb4b4] focus:outline-none focus:border-red-400"
+                    style={{ fontFamily: "'Albert Sans', sans-serif" }}
+                  />
                 </div>
 
                 <div className="mb-6">
@@ -605,14 +569,6 @@ export default function Signup() {
                 )}
                 <div className="rounded-[18px] border border-[#e9e9e9] bg-[#fafafa] p-5">
                   <p className="text-[13px] font-semibold uppercase tracking-[0.18em] text-[#9b9b9b]">
-                    Account name
-                  </p>
-                  <p className="mt-1 text-[18px] font-semibold text-black">
-                    {displayName.trim() || "Unnamed user"}
-                  </p>
-                </div>
-                <div className="rounded-[18px] border border-[#e9e9e9] bg-[#fafafa] p-5">
-                  <p className="text-[13px] font-semibold uppercase tracking-[0.18em] text-[#9b9b9b]">
                     Email address
                   </p>
                   <p className="mt-1 text-[18px] font-semibold text-black">
@@ -628,6 +584,9 @@ export default function Signup() {
                   </p>
                   <p className="mt-1 text-[15px] text-[#5b5b5b]">
                     {gender ? gender.charAt(0).toUpperCase() + gender.slice(1) : "Gender not set"}
+                  </p>
+                  <p className="mt-1 text-[15px] text-[#5b5b5b]">
+                    {dietaryRestrictions.trim() ? `Dietary: ${dietaryRestrictions.trim()}` : "No dietary information"}
                   </p>
                   <p className="mt-1 text-[15px] text-[#5b5b5b]">
                     {contactNumber.trim() ? `Contact: ${contactNumber.trim()}` : "Contact number not set"}
