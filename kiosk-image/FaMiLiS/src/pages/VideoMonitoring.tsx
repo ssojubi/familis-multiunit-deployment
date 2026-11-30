@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState, useCallback, type ReactNode } from "react";
+import KioskAssignments, { KioskAssignmentControl, type RegisteredKiosk } from "../components/KioskAssignments";
+import { useEffect, useRef, useState, useCallback, useMemo, type ReactNode } from "react";
 import { io, Socket } from "socket.io-client";
 import { useSearchParams } from "react-router-dom";
 import { getApiBase, getSocketUrl } from "../apiConfig";
-import AnnouncementComposer from "../components/AnnouncementComposer";
-import KioskMessageForm from "../components/KioskMessageForm";
 import { apiFetch } from "../lib/api";
 import { PageHeader, PageTitle } from "../components/PageHeader";
 import { getAdminRoomContext, saveAdminRoomContext } from "../adminRoomContext";
@@ -13,7 +12,7 @@ import { receivePeerSignal } from "../lib/peerSignaling";
 type RecordingStatus = "ready" | "recording" | "paused" | "completed";
 type PresenceStage = "logged_in" | "consent_pending" | "ready" | "survey" | "profile" | "history";
 type CameraState = "on" | "off" | "blocked" | "unavailable";
-type TesterAccount = { id: number; username: string; kioskNumber?: number | null; kioskEnabled?: boolean; cameraEnabled?: boolean; lastFrameAt?: number | null };
+type TesterAccount = { online?: boolean; id: number; username: string; kioskNumber?: number | null; kioskEnabled?: boolean; cameraEnabled?: boolean; lastFrameAt?: number | null };
 type ControlNotice = { testerId: number; kind: "ok" | "error"; text: string };
 type TesterPresence = {
   testerId: number;
@@ -75,6 +74,8 @@ interface ClientToServerEvents {
 type KioskConnectionState = "streaming" | "reconnecting" | "idle" | "offline";
 
 type RemoteKiosk = {
+  kioskNumber?: number;
+  signalPeerId?: string;
   testerId?: number;
   peerId: string;
   label: string;
@@ -95,7 +96,7 @@ type RemoteKiosk = {
 
 type ActiveRoom = { id: number; roomCode: string; foodId: number; foodName: string; sessionsActive: number };
 type LayoutMode = "icon-grid" | "sidebar-spotlight" | "pinned-grid" | "show-all";
-type StatusFilter = "all" | "streaming" | "reconnecting" | "idle" | "offline" | "disabled";
+type StatusFilter = "all" | "streaming" | "reconnecting" | "idle" | "offline" | "disabled" | "enabled";
 type KioskSort = "tester-asc" | "tester-desc" | "food-asc" | "food-desc";
 
 const MAX_PINNED = 4;
@@ -235,11 +236,13 @@ function KioskStatusTile({
   return (
     <div
       onClick={onSelect}
+      role="button" tabIndex={0} aria-label={`Open ${kiosk.label}, ${kiosk.accountName}`}
+      onKeyDown={event => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); onSelect(); } }}
       className={`
         relative self-start overflow-hidden rounded-xl border transition-all cursor-pointer
         ${isSelected
           ? "border-[#e8174a] bg-red-50/40 shadow-md ring-1 ring-[#e8174a]/20"
-          : "border-gray-200 bg-white hover:border-gray-300 hover:shadow-sm"
+          : kiosk.testerId == null || kiosk.kioskEnabled === false ? "border-gray-200 bg-gray-100 text-gray-500 hover:border-gray-400 hover:shadow-sm" : "border-gray-200 bg-white hover:border-gray-300 hover:shadow-sm"
         }
       `}
     >
@@ -590,8 +593,8 @@ function KioskControlPanel({
       </div>
       <p className="text-[11px] text-gray-500 mt-2">
         Camera off: stops a live recording (saved as incomplete) and turns the tester's camera off; they stay on the
-        session page and can record again once you turn it back on. Kiosk off: the tester also cannot join rooms.
-        Turning the kiosk off, or ending the session, saves a live session as incomplete and sends the tester to the survey.
+        session page and can record again once you turn it back on. Kiosk off hides the camera and ratings until
+        re-enabled, preserving entered answers. End live session saves the recording as incomplete.
       </p>
       {notice && notice.testerId === kiosk.testerId ? (
         <p role="status" className={`text-[12px] font-semibold mt-2 ${notice.kind === "ok" ? "text-green-700" : "text-red-600"}`}>{notice.text}</p>
@@ -615,6 +618,7 @@ function StatusFilterBar({
     { key: "reconnecting", label: "Reconnecting" },
     { key: "idle", label: "Online" },
     { key: "offline", label: "Offline" },
+    { key: "enabled", label: "Enabled only" },
     { key: "disabled", label: "Disabled" },
   ];
 
@@ -660,12 +664,17 @@ function KioskMonitorDetail() {
       localStorage.getItem("familis.user") || localStorage.getItem("user");
     const user = storedUser ? JSON.parse(storedUser) : null;
     const userRole = user?.role;
-    if (userRole === "admin") return { role: "viewer" };
-    if (userRole === "staff" || userRole === "tester") {
+    if (userRole && userRole !== "tester") return { role: "viewer" };
+    if (userRole === "tester") {
       return { role: "host" };
     }
     return { role: null };
   });
+  const [emergencyOpen, setEmergencyOpen] = useState(false);
+  const [emergencyBusy, setEmergencyBusy] = useState(false);
+  const [emergencyError, setEmergencyError] = useState("");
+  const [registeredKiosks, setRegisteredKiosks] = useState<RegisteredKiosk[]>([]);
+  const emptyStream = useMemo(() => new MediaStream(), []);
   const [testerAccounts, setTesterAccounts] = useState<TesterAccount[]>([]);
   const [activeRooms, setActiveRooms] = useState<ActiveRoom[]>([]);
   const [deactivatingRoom, setDeactivatingRoom] = useState(false);
@@ -702,36 +711,29 @@ function KioskMonitorDetail() {
 
   const presenceByTester = new Map(testerPresence.map((presence) => [presence.testerId, presence]));
   const accountByTester = new Map(testerAccounts.map((account) => [account.id, account]));
-  const connectedKiosks = remoteKiosks.map((kiosk) => {
-    const presence = kiosk.testerId == null ? undefined : presenceByTester.get(kiosk.testerId);
-    const account = kiosk.testerId == null ? undefined : accountByTester.get(kiosk.testerId);
+  const allKiosks: RemoteKiosk[] = registeredKiosks.map(registered => {
+    const account = registered.userId == null ? undefined : accountByTester.get(registered.userId);
+    const presence = registered.userId == null ? undefined : presenceByTester.get(registered.userId);
+    const remote = registered.userId == null ? undefined : remoteKiosks.find(kiosk => kiosk.testerId === registered.userId);
     return {
-      ...kiosk,
-      kioskEnabled: account?.kioskEnabled ?? true,
-      cameraEnabled: account?.cameraEnabled ?? true,
-      lastFrameAt: account?.lastFrameAt ?? null,
-      cameraState: presence?.cameraState ?? null,
-      label: account?.kioskNumber ? `Kiosk ${String(account.kioskNumber).padStart(3, "0")}` : "Unassigned kiosk",
-      accountName: account?.username || presence?.testerName || kiosk.label,
-      foodName: presence ? presence.foodName : kiosk.foodName || null,
-      workflowStage: presence?.stage ?? (kiosk.status === "recording" ? "ready" : null),
-      roomCode: presence?.roomCode ?? null,
+      ...remote,
+      peerId: `kiosk:${registered.number}`, signalPeerId: remote?.peerId,
+      kioskNumber: registered.number, testerId: registered.userId ?? undefined,
+      label: `Kiosk ${String(registered.number).padStart(3, "0")}`,
+      accountName: registered.userId == null ? "No User" : account?.username || registered.username || "Assigned taster",
+      stream: remote?.stream ?? emptyStream, status: remote?.status ?? null,
+      sessionId: remote?.sessionId ?? null,
+      foodName: presence?.foodName ?? remote?.foodName ?? null,
+      connectionState: remote?.connectionState ?? (presence ? "idle" : "offline"),
+      workflowStage: presence?.stage ?? null, roomCode: presence?.roomCode ?? null,
+      kioskEnabled: registered.enabled, cameraEnabled: account?.cameraEnabled ?? true,
+      lastFrameAt: account?.lastFrameAt ?? null, cameraState: presence?.cameraState ?? null,
     };
   });
-  const allKiosks: RemoteKiosk[] = [...connectedKiosks, ...testerAccounts
-    .filter((account) => !remoteKiosks.some((kiosk) => kiosk.testerId === account.id))
-    .map((account): RemoteKiosk => {
-      const presence = presenceByTester.get(account.id);
-      return { peerId: `account:${account.id}`, testerId: account.id,
-        label: account.kioskNumber ? `Kiosk ${String(account.kioskNumber).padStart(3, "0")}` : "Unassigned kiosk", accountName: account.username, stream: new MediaStream(), status: null, sessionId: null,
-        foodName: presence?.foodName ?? null, connectionState: presence ? "idle" : "offline",
-        workflowStage: presence?.stage ?? null, roomCode: presence?.roomCode ?? null,
-        kioskEnabled: account.kioskEnabled ?? true, cameraEnabled: account.cameraEnabled ?? true,
-        lastFrameAt: account.lastFrameAt ?? null, cameraState: presence?.cameraState ?? null };
-    })];
   const filteredKiosks = allKiosks.filter((k) => {
     if (foodFilter && k.foodName !== foodFilter) return false;
-    if (statusFilter === "disabled") { if (k.kioskEnabled !== false && k.cameraEnabled !== false) return false; }
+    if (statusFilter === "enabled") { if (k.kioskEnabled !== true) return false; }
+    else if (statusFilter === "disabled") { if (k.kioskEnabled !== false && k.cameraEnabled !== false) return false; }
     else if (statusFilter !== "all" && k.connectionState !== statusFilter) return false;
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
@@ -768,10 +770,11 @@ function KioskMonitorDetail() {
 
   const statusCounts: Record<StatusFilter, number> = {
     all: allKiosks.length,
-    streaming: remoteKiosks.filter((k) => k.connectionState === "streaming").length,
+    streaming: allKiosks.filter((k) => k.connectionState === "streaming").length,
     reconnecting: allKiosks.filter((k) => k.connectionState === "reconnecting").length,
     idle: allKiosks.filter((k) => k.connectionState === "idle").length,
     offline: allKiosks.filter((k) => k.connectionState === "offline").length,
+    enabled: allKiosks.filter(k => k.kioskEnabled === true).length,
     disabled: allKiosks.filter((k) => k.kioskEnabled === false || k.cameraEnabled === false).length,
   };
 
@@ -780,6 +783,17 @@ function KioskMonitorDetail() {
 
   const [controlBusy, setControlBusy] = useState(false);
   const [controlNotice, setControlNotice] = useState<ControlNotice | null>(null);
+
+  const refreshKiosks = useCallback(async () => {
+    const responses = await Promise.all([apiFetch("/api/kiosk-assignments"), apiFetch("/api/kiosks/testers")]);
+    const [registry, testers] = await Promise.all(responses.map(response => response.json()));
+    if (!responses[0].ok || !registry.ok || !responses[1].ok || !testers.ok) throw new Error(registry.error || testers.error || "Could not refresh kiosks.");
+    const kioskIds = new Set((registry.kiosks as RegisteredKiosk[]).map(kiosk => `kiosk:${kiosk.number}`));
+    setModalKioskId(current => current && kioskIds.has(current) ? current : null);
+    setSelectedKioskId(current => current && kioskIds.has(current) ? current : null);
+    setRegisteredKiosks(registry.kiosks ?? []);
+    setTesterAccounts(testers.testers ?? []);
+  }, []);
 
   const describeResult = (json: { endedSessions?: number; notified?: boolean }) =>
     `${json.endedSessions ? ` ${json.endedSessions} live session${json.endedSessions === 1 ? "" : "s"} ended as incomplete.` : ""}${
@@ -798,6 +812,7 @@ function KioskMonitorDetail() {
         setTesterAccounts((current) => current.map((account) => account.id === kiosk.testerId
           ? { ...account, kioskEnabled: json.kioskEnabled, cameraEnabled: json.cameraEnabled } : account));
       }
+      await refreshKiosks();
       setControlNotice({ testerId: kiosk.testerId, kind: "ok", text: success(json) });
     } catch (error) {
       setControlNotice({ testerId: kiosk.testerId, kind: "error", text: error instanceof Error ? error.message : "The change could not be applied." });
@@ -810,7 +825,7 @@ function KioskMonitorDetail() {
     const turningOff = change.kioskEnabled === false || change.cameraEnabled === false;
     const what = change.kioskEnabled !== undefined ? "kiosk" : "camera";
     const live = kiosk.status === "recording" || kiosk.connectionState === "streaming";
-    if (turningOff && !window.confirm(`Disable the ${what} for ${kiosk.label}?${live ? " Their live recording will be ended as incomplete." : ""}`)) return;
+    if (turningOff && !window.confirm(`Disable the ${what} for ${kiosk.label}?${live ? " Their camera and ratings will be unavailable while disabled." : ""}`)) return;
     void runControl(
       kiosk,
       () => apiFetch(`/api/users/${kiosk.testerId}/kiosk-controls`, {
@@ -829,24 +844,10 @@ function KioskMonitorDetail() {
     );
   };
 
-  const renderControls = (kiosk: RemoteKiosk) => role === "viewer" && kiosk.testerId != null ? (
+  const renderControls = (kiosk: RemoteKiosk) => role === "viewer" && kiosk.kioskNumber != null ? (
     <div onClick={event => event.stopPropagation()}>
-      {!testerAccounts.find(a => a.id === kiosk.testerId)?.kioskNumber && <button className="px-3 py-2 text-sm font-semibold text-[#e8174a]" disabled={controlBusy} onClick={() => {
-        void runControl(kiosk, () => apiFetch(`/api/users/${kiosk.testerId}/kiosk-number/auto`, { method: "POST" }), (json) => {
-          setTesterAccounts(current => current.map(a => a.id === kiosk.testerId ? { ...a, kioskNumber: json.kioskNumber } : a));
-          return `Assigned kiosk ${String(json.kioskNumber).padStart(3, "0")}.`;
-        });
-      }}>Assign next kiosk</button>}
-      <button className="px-3 py-2 text-sm font-semibold text-[#e8174a]" disabled={controlBusy} onClick={() => {
-        const value = window.prompt("Bind account to kiosk number (001 onwards). Leave blank to unbind.", String(testerAccounts.find(a => a.id === kiosk.testerId)?.kioskNumber ?? ""));
-        if (value === null) return;
-        const kioskNumber = value.trim() === "" ? null : Number(value);
-        if (kioskNumber !== null && (!Number.isInteger(kioskNumber) || kioskNumber < 1 || kioskNumber > 999999)) { window.alert("Enter a whole number from 001 to 999999."); return; }
-        void runControl(kiosk, () => apiFetch(`/api/users/${kiosk.testerId}/kiosk-number`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kioskNumber }) }), (json) => {
-          setTesterAccounts(current => current.map(a => a.id === kiosk.testerId ? { ...a, kioskNumber: json.kioskNumber } : a));
-          return "Kiosk binding saved.";
-        });
-      }}>Change / remove binding</button>
+      <KioskAssignmentControl key={kiosk.kioskNumber} kiosk={{ number: kiosk.kioskNumber, enabled: kiosk.kioskEnabled !== false, userId: kiosk.testerId ?? null }} tasters={testerAccounts} onChanged={refreshKiosks} />
+      {kiosk.testerId != null &&
     <KioskControlPanel
       kiosk={kiosk}
       busy={controlBusy}
@@ -854,10 +855,15 @@ function KioskMonitorDetail() {
       onToggleCamera={() => setKioskControl(kiosk, { cameraEnabled: kiosk.cameraEnabled === false })}
       onToggleKiosk={() => setKioskControl(kiosk, { kioskEnabled: kiosk.kioskEnabled === false })}
       onEndSession={() => endKioskSession(kiosk)}
-    />
-    <KioskMessageForm key={kiosk.testerId} testerId={kiosk.testerId} />
+    />}
     </div>
   ) : null;
+
+  useEffect(() => {
+    const clearRooms = () => { setActiveRooms([]); setRoomId(""); };
+    window.addEventListener("familis:emergency-stop", clearRooms);
+    return () => window.removeEventListener("familis:emergency-stop", clearRooms);
+  }, []);
 
   // ── Data fetching (unchanged) ──
 
@@ -875,10 +881,7 @@ function KioskMonitorDetail() {
           setActiveRooms(rooms);
           setRoomId(current => rooms.some(room => room.roomCode === current) ? current : rooms[0]?.roomCode ?? "");
         }
-        const testerResponse = await apiFetch("/api/kiosks/testers");
-        const testers = await testerResponse.json();
-        if (!testerResponse.ok || !testers.ok) throw new Error(testers.error || "Could not load testers.");
-        if (!cancelled) setTesterAccounts(testers.testers ?? []);
+        if (!cancelled) await refreshKiosks();
       } catch (error) {
         if (!cancelled) setRoomMessage(error instanceof Error ? error.message : "Could not refresh monitoring.");
       } finally {
@@ -887,7 +890,7 @@ function KioskMonitorDetail() {
     };
     void refresh();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [role]);
+  }, [role, refreshKiosks]);
 
   useEffect(() => {
     if (role === "viewer" && roomId) {
@@ -934,7 +937,7 @@ function KioskMonitorDetail() {
   const deactivateTestingRoom = async () => {
     if (!selectedRoom || deactivatingRoom) return;
     const closingRoom = selectedRoom;
-    if (!window.confirm(`Deactivate room ${closingRoom.roomCode} for ${closingRoom.foodName}? New testers will no longer be able to join this room.`)) return;
+    if (!window.confirm(`Deactivate session ${closingRoom.roomCode} for ${closingRoom.foodName}? New testers will no longer be able to join this room.`)) return;
     setDeactivatingRoom(true);
     setRoomMessage(null);
     try {
@@ -1241,6 +1244,7 @@ function KioskMonitorDetail() {
     socket.on("tester-presence-snapshot", (data) => {
       const nextPresence = Array.isArray(data) ? data : [];
       setTesterPresence(nextPresence);
+      setTesterAccounts(current => current.map(account => ({ ...account, online: nextPresence.some(presence => presence.testerId === account.id) })));
 
     });
 
@@ -1299,24 +1303,17 @@ function KioskMonitorDetail() {
   // ── Layout action handlers ──
 
   const handleTileClick = (peerId: string) => {
-    if (peerId.startsWith("account:")) {
-      if (layoutMode === "icon-grid") setModalKioskId(peerId);
-      else setSelectedKioskId(peerId);
-      return;
-    }
-    const pc = peerConnectionsRef.current.get(peerId);
-    if (pc && pc.connectionState !== "connected") {
+    const signalId = allKiosks.find(kiosk => kiosk.peerId === peerId)?.signalPeerId;
+    const pc = signalId ? peerConnectionsRef.current.get(signalId) : undefined;
+    if (signalId && pc && pc.connectionState !== "connected") {
       pc.close();
-      peerConnectionsRef.current.delete(peerId);
-      cameraRetryRef.current.delete(peerId);
-      createPeerConnectionFor(peerId);
-      socketRef.current?.emit("request-stream", { to: peerId });
+      peerConnectionsRef.current.delete(signalId);
+      cameraRetryRef.current.delete(signalId);
+      createPeerConnectionFor(signalId);
+      socketRef.current?.emit("request-stream", { to: signalId });
     }
-    if (layoutMode === "icon-grid") {
-      setModalKioskId(peerId);
-    } else {
-      setSelectedKioskId(peerId);
-    }
+    if (layoutMode === "sidebar-spotlight") setSelectedKioskId(peerId);
+    else setModalKioskId(peerId);
   };
 
   const togglePin = (peerId: string) => {
@@ -1354,11 +1351,36 @@ function KioskMonitorDetail() {
         <div className="max-w-[1400px] mx-auto">
           {/* Title section */}
           <div className="mb-5">
-            <PageTitle title="Kiosk Management" subtitle="Assign kiosk numbers, manage access, and view live testing sessions." />
+            <div className="flex items-start justify-between gap-4">
+              <PageTitle title="Kiosk Management" subtitle="Assign kiosk numbers, manage access, and view live testing sessions." />
+              {role === "viewer" && <button className="rounded-lg bg-red-700 px-4 py-3 font-semibold text-white" onClick={() => setEmergencyOpen(true)}>Emergency Button</button>}
+            </div>
+            {emergencyOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="emergency-title">
+              <div className="max-w-md rounded-xl bg-white p-6 shadow-xl">
+                <h2 id="emergency-title" className="text-xl font-bold">Stop all sessions?</h2>
+                <p className="my-4">This will stop all sessions and active recordings, mark interrupted sessions as Incomplete, and log out all logged-in operators and tasters. Administrator accounts will remain signed in.</p>
+                {emergencyError && <p role="alert" className="text-red-700">{emergencyError}</p>}
+                <div className="flex justify-end gap-3">
+                  <button disabled={emergencyBusy} onClick={() => setEmergencyOpen(false)}>Cancel</button>
+                  <button disabled={emergencyBusy} className="rounded-lg bg-red-700 px-4 py-2 text-white" onClick={async () => {
+                    setEmergencyBusy(true); setEmergencyError("");
+                    try {
+                      const response = await fetch(`${API_BASE}/api/kiosks/emergency-stop`, { method: "POST", credentials: "include" });
+                      const data = await response.json();
+                      if (!response.ok) throw new Error(data.error || "Emergency stop failed.");
+                      setEmergencyOpen(false);
+                    } catch (error) { setEmergencyError((error as Error).message); }
+                    finally { setEmergencyBusy(false); }
+                  }}>{emergencyBusy ? "Stopping…" : "Proceed"}</button>
+                </div>
+              </div>
+            </div>}
             <p className="text-[12px] text-gray-500 mt-1">
               Activate a food on the dashboard, share its session ID, then tasters log in, join, consent, and start recording. Their camera feed and captured frames go through the existing kiosk and FER pipeline.
             </p>
           </div>
+
+          {role === "viewer" && <KioskAssignments kiosks={registeredKiosks} onChanged={refreshKiosks} />}
 
           {/* Top controls bar */}
           <section className="bg-white rounded-xl border border-gray-100 shadow-sm p-4 sm:p-5 mb-5">
@@ -1393,12 +1415,11 @@ function KioskMonitorDetail() {
                     Copy Session ID
                   </button>
                   {role === "viewer" ? <button type="button" onClick={() => void deactivateTestingRoom()} disabled={!selectedRoom || deactivatingRoom} className="rounded-md border border-red-200 bg-white px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed">
-                    {deactivatingRoom ? "Deactivating…" : "Deactivate Room"}
+                    {deactivatingRoom ? "Deactivating…" : "Deactivate Session"}
                   </button> : null}
                 </div>
               </div>
 
-              {role === "viewer" && <AnnouncementComposer tasters={testerAccounts} />}
               {roomMessage ? <p role="status" className={`text-xs ${(roomMessage.startsWith("Room ready") || roomMessage.startsWith("Room deactivated")) ? "text-green-700" : "text-red-600"}`}>{roomMessage}</p> : null}
             </div>
           </section>

@@ -1,4 +1,5 @@
-import { queueAnnouncement, deliverAnnouncements } from "./announcements.js";
+import { writeBackupArchive } from "./backupArchive.js";
+import { mutateKiosk, bulkKiosks, kioskAccess } from "./kioskAssignments.js";
 import express from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
@@ -64,7 +65,8 @@ const DEFAULT_PREFERENCES = {
     dataStorage: { label: "I understand data is stored locally on this lab system", helper: "All data stays on-premises. This is a lab demo, not a clinical or commercial deployment." },
   },
   additionalRoles: [],
-  roleTabAccess: { staff: ["food", "participants"], tester: [] },
+  operatorStatsDefaultApplied: true,
+  roleTabAccess: { staff: ["food", "participants", "monitor", "stats"], tester: [] },
   frameRetentionDays: 30,
   backup: { frequency: "weekly", destination: "local", time: "02:00", cloudUrl: "" },
 };
@@ -167,9 +169,9 @@ async function getAccessRow(userId) {
   if (!poolPromise) throw new Error("Database is not ready.");
   const pool = await poolPromise;
   const [rows] = await pool.query(
-    `SELECT role, is_active, kiosk_enabled, camera_enabled,
-            UNIX_TIMESTAMP(access_revoked_at) AS revoked_at_epoch
-       FROM users WHERE user_id = ?`,
+    `SELECT u.role, u.is_active, u.kiosk_number, COALESCE(k.enabled, 0) AS kiosk_enabled, k.enabled AS registry_enabled, u.camera_enabled,
+            UNIX_TIMESTAMP(u.access_revoked_at) AS revoked_at_epoch
+       FROM users u LEFT JOIN kiosk_assignments k ON k.kiosk_number = u.kiosk_number WHERE u.user_id = ?`,
     [id],
   );
   const row = rows[0] ?? null;
@@ -192,7 +194,7 @@ async function checkAuth(auth) {
   return {
     ok: true,
     auth: { ...auth, role: String(row.role) },
-    access: { kioskEnabled: Boolean(row.kiosk_enabled), cameraEnabled: Boolean(row.camera_enabled) },
+    access: kioskAccess(row),
   };
 }
 
@@ -227,7 +229,7 @@ import { createServer as createHttpsServer } from 'https';
 import { Server } from 'socket.io';
 import fs from 'fs';
 import os from 'os';
-import { gzipSync } from "zlib";
+
 
 // Use HTTPS only when requested; Kubernetes runs plain HTTP inside the cluster.
 let http;
@@ -436,13 +438,52 @@ function removeTesterFromRooms(userId) {
   }
 }
 
+async function canAccessTabs(role, tabs) {
+  if (role === "admin") return true;
+  try {
+    const pool = await poolPromise;
+    const [[row]] = await pool.query("SELECT setting_value FROM app_settings WHERE setting_key = 'preferences'");
+    const prefs = row ? (typeof row.setting_value === "string" ? JSON.parse(row.setting_value) : row.setting_value) : DEFAULT_PREFERENCES;
+    if (role === "staff" && tabs.includes("stats") && prefs.operatorStatsDefaultApplied !== true) return true;
+    const allowed = prefs.roleTabAccess?.[role] ?? DEFAULT_PREFERENCES.roleTabAccess[role] ?? [];
+    return tabs.some(tab => allowed.includes(tab));
+  } catch { return false; }
+}
+const canMonitor = role => canAccessTabs(role, ["monitor"]);
+function requireMediaTabs(...tabs) {
+  return async (req, res, next) => {
+    if (await canAccessTabs(req.auth.role, tabs)) return next();
+    res.status(403).json({ ok: false, error: "Your role does not have access to this media." });
+  };
+}
+
+async function publishKioskAccess(userIds) {
+  for (const userId of userIds) {
+    invalidateAccessCache(userId);
+    const row = await getAccessRow(userId);
+    for (const socket of testerSockets(userId)) socket.emit("kiosk-controls-changed", kioskAccess(row ?? {}));
+  }
+  io.to(ADMIN_PRESENCE_ROOM).emit("kiosk-bindings-updated");
+}
+
+async function releaseKioskUser(userId, { unbind = false } = {}) {
+  const pool = await poolPromise;
+  await endLiveSessionsForUser(pool, userId, "user-left");
+  if (unbind) {
+    const result = await mutateKiosk(pool, { userId, releaseUser: true });
+    await publishKioskAccess(result.affected);
+  }
+  removeTesterFromRooms(userId);
+}
+
 io.on('connection', (socket) => {
   console.log(`User connected: ${socket.id}`);
 
   const joinRoom = async (roomId) => {
     let normalizedRoomId = String(roomId || "").trim();
     if (!normalizedRoomId) return;
-    const role = socket.data.auth.role === "admin" ? "viewer" : "host";
+    const role = await canMonitor(socket.data.auth.role) ? "viewer" : "host";
+    if (role === "host" && socket.data.auth.role !== "tester") return;
     try {
       const pool = await poolPromise;
       if (socket.data.auth.role === "tester") {
@@ -522,7 +563,7 @@ io.on('connection', (socket) => {
   };
   socket.on('join-room', joinRoom);
   socket.on('monitor-all-rooms', async () => {
-    if (socket.data.auth.role !== "admin" || socket.data.refreshingRooms) return;
+    if (!(await canMonitor(socket.data.auth.role)) || socket.data.refreshingRooms) return;
     socket.join(ADMIN_PRESENCE_ROOM);
     emitTesterPresenceSnapshot(socket);
     socket.data.refreshingRooms = true;
@@ -583,13 +624,7 @@ io.on('connection', (socket) => {
     });
     emitTesterPresenceSnapshot();
   });
-  socket.on("announcement-dismissed", async ({ id } = {}) => {
-    if (socket.data.auth?.role !== "tester" || typeof id !== "string") return;
-    try {
-      const pool = await poolPromise;
-      await pool.query("UPDATE tester_announcements SET dismissed_at = NOW(3) WHERE announcement_id = ? AND user_id = ? AND scheduled_at <= NOW(3)", [id, socket.data.auth.id]);
-    } catch (error) { console.error("Announcement dismissal failed:", error); }
-  });
+
   const sharedRoom = (peerId) => [...(socket.data.roomIds ?? [])].find((id) => rooms.get(id)?.has(socket.id) && rooms.get(id)?.has(peerId));
 
   socket.on('signal', (data) => {
@@ -601,30 +636,30 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('request-stream', (data) => {
-    if (socket.data.auth.role !== "admin" || !socket.data.roomId) return;
+  socket.on('request-stream', async (data) => {
+    if (!(await canMonitor(socket.data.auth.role)) || !socket.data.roomId) return;
     const destination = rooms.get(sharedRoom(data?.to))?.get(data?.to);
     if (data?.to && destination?.role === "host") {
       io.to(data.to).emit("stream-request", { from: socket.id });
     }
   });
 
-  socket.on('stop-stream', (data) => {
-    if (socket.data.auth.role !== "admin" || !socket.data.roomId) return;
+  socket.on('stop-stream', async (data) => {
+    if (!(await canMonitor(socket.data.auth.role)) || !socket.data.roomId) return;
     const destination = rooms.get(sharedRoom(data?.to))?.get(data?.to);
     if (data?.to && destination?.role === "host") {
       io.to(data.to).emit("stream-stop", { from: socket.id });
     }
   });
 
-  socket.on('admin-start-stream', (data) => {
-    if (socket.data.auth.role !== "admin" || !socket.data.roomId) return;
+  socket.on('admin-start-stream', async (data) => {
+    if (!(await canMonitor(socket.data.auth.role)) || !socket.data.roomId) return;
     const { room: _room, ...rest } = data ?? {};
     socket.to(socket.data.roomId).emit('admin-start-stream', rest);
   });
 
-  socket.on('admin-stop-stream', () => {
-    if (socket.data.auth.role !== "admin" || !socket.data.roomId) return;
+  socket.on('admin-stop-stream', async () => {
+    if (!(await canMonitor(socket.data.auth.role)) || !socket.data.roomId) return;
     socket.to(socket.data.roomId).emit('admin-stop-stream');
   });
 
@@ -699,6 +734,8 @@ io.on('connection', (socket) => {
       const existing = testerPresenceDisconnectTimers.get(testerId);
       if (existing) clearTimeout(existing);
       const timer = setTimeout(() => {
+        if ([...testerPresenceSockets.values()].some(p => p.testerId === testerId)) return;
+        void releaseKioskUser(testerId).catch(error => console.error("Could not release offline kiosk:", error));
         testerPresenceDisconnectTimers.delete(testerId);
         testerCameraStatus.delete(testerId);
         emitTesterPresenceSnapshot();
@@ -789,9 +826,9 @@ const uploadParticipantPhoto = multer({
   },
 }).single("photo");
 
-app.use("/uploads/frame_logs", requireAuth, requireAdmin, express.static(frameLogsRoot));
-app.use("/uploads/participants", requireAuth, requireAdmin, express.static(participantsUploadsDir));
-app.use("/uploads/kiosks", requireAuth, requireAdmin, express.static(kiosksUploadsDir));
+app.use("/uploads/frame_logs", requireAuth, requireMediaTabs("monitor", "stats"), express.static(frameLogsRoot));
+app.use("/uploads/participants", requireAuth, requireMediaTabs("participants"), express.static(participantsUploadsDir));
+app.use("/uploads/kiosks", requireAuth, requireMediaTabs("monitor"), express.static(kiosksUploadsDir));
 app.use("/uploads/foods", requireAuth, express.static(foodUploadsDir));
 app.use("/uploads", requireAuth, (_req, res) => {
   return res.status(404).json({ ok: false, error: "Upload not found." });
@@ -802,17 +839,6 @@ async function start() {
     poolPromise = initDb();
   }
   const pool = await poolPromise;
-  let dispatchingAnnouncements = false;
-  async function dispatchAnnouncements() {
-    if (dispatchingAnnouncements) return;
-    dispatchingAnnouncements = true;
-    try {
-      const sockets = [...testerPresenceSockets.keys()].map(id => io.sockets.sockets.get(id)).filter(Boolean);
-      await deliverAnnouncements(pool, sockets);
-    } catch (error) { console.error("Announcement delivery failed:", error); }
-    finally { dispatchingAnnouncements = false; }
-  }
-  setInterval(() => void dispatchAnnouncements(), 3000).unref();
 
   async function runFrameRetentionCleanup() {
     try {
@@ -864,6 +890,7 @@ async function start() {
         SET s.status = 'pending',
             s.end_time = COALESCE(s.end_time, fl.last_frame_at, s.start_time, NOW())
         WHERE s.status = 'active'
+          AND NOT EXISTS (SELECT 1 FROM users u LEFT JOIN kiosk_assignments k ON k.kiosk_number = u.kiosk_number WHERE u.user_id = s.user_id AND (k.enabled = 0 OR u.camera_enabled = 0))
           AND COALESCE(fl.last_frame_at, s.start_time, s.created_at) < ?
         `,
         [cutoff],
@@ -1008,9 +1035,10 @@ async function start() {
 
   app.get("/api/kiosks/testers", requireAuth, requireTabAccess("monitor"), async (_req, res) => {
     try {
-      const [rows] = await pool.query("SELECT user_id, username, kiosk_number, kiosk_enabled, camera_enabled FROM users WHERE role = 'tester' AND is_active = 1 ORDER BY username, user_id");
+      const [rows] = await pool.query("SELECT u.user_id, u.username, u.kiosk_number, COALESCE(k.enabled, 0) AS kiosk_enabled, u.camera_enabled FROM users u LEFT JOIN kiosk_assignments k ON k.kiosk_number = u.kiosk_number WHERE u.role = 'tester' AND u.is_active = 1 ORDER BY u.username, u.user_id");
       res.json({ ok: true, testers: rows.map(row => ({
         id: Number(row.user_id), username: String(row.username), kioskNumber: row.kiosk_number,
+        online: [...testerPresenceSockets.values()].some(presence => presence.testerId === Number(row.user_id)),
         kioskEnabled: Boolean(row.kiosk_enabled), cameraEnabled: Boolean(row.camera_enabled),
         lastFrameAt: testerLastFrameAt.get(Number(row.user_id)) ?? null,
       })) });
@@ -1019,43 +1047,119 @@ async function start() {
     }
   });
 
-  app.post("/api/users/:userId/kiosk-number/auto", requireAuth, requireAdmin, async (req, res) => {
-    let connection;
+  app.get("/api/kiosk-assignments", requireAuth, requireTabAccess("monitor"), async (_req, res) => {
     try {
-      connection = await pool.getConnection();
-      await connection.beginTransaction();
-      // Lock in a fixed order so simultaneous assignments cannot choose the same number.
-      const [users] = await connection.query("SELECT user_id, role, kiosk_number FROM users ORDER BY user_id FOR UPDATE");
-      const user = users.find(row => Number(row.user_id) === Number(req.params.userId) && row.role === "tester");
-      if (!user) { await connection.rollback(); return res.status(404).json({ ok: false, error: "Tester not found." }); }
-      let number = user.kiosk_number == null ? null : Number(user.kiosk_number);
-      if (number === null) {
-        const used = new Set(users.filter(row => row.kiosk_number != null).map(row => Number(row.kiosk_number)));
-        number = 1;
-        while (used.has(number)) number++;
-        if (number > 999999) { await connection.rollback(); return res.status(409).json({ ok: false, error: "No kiosk numbers available." }); }
-        await connection.query("UPDATE users SET kiosk_number = ? WHERE user_id = ?", [number, user.user_id]);
-      }
-      await connection.commit();
-      return res.json({ ok: true, kioskNumber: number });
-    } catch (error) {
-      if (connection) await connection.rollback();
-      return res.status(500).json({ ok: false, error: "Could not assign kiosk number. Please retry." });
-    } finally { connection?.release(); }
+      const [kiosks] = await pool.query(`SELECT k.kiosk_number AS number, k.enabled, u.user_id AS userId, u.username
+        FROM kiosk_assignments k LEFT JOIN users u ON u.kiosk_number = k.kiosk_number ORDER BY k.kiosk_number`);
+      res.json({ ok: true, kiosks: kiosks.map(k => ({ ...k, enabled: Boolean(k.enabled) })) });
+    } catch { res.status(500).json({ ok: false, error: "Could not load kiosks." }); }
   });
 
-  app.patch("/api/users/:userId/kiosk-number", requireAuth, requireAdmin, async (req, res) => {
-    const number = req.body?.kioskNumber;
-    if (number !== null && (!Number.isInteger(number) || number < 1 || number > 999999)) {
-      return res.status(400).json({ ok: false, error: "Enter a kiosk number from 001 to 999999." });
+  app.post("/api/kiosk-assignments/bulk", requireAuth, requireTabAccess("monitor"), async (req, res) => {
+    try {
+      const result = await bulkKiosks(pool, req.body?.action);
+      invalidateAccessCache();
+      if (req.body.action === "unbind-all") {
+        for (const userId of result.affected) {
+          await endLiveSessionsForUser(pool, userId, "user-left");
+          removeTesterFromRooms(userId);
+        }
+      }
+      await publishKioskAccess(result.affected);
+      res.json({ ok: true });
+    } catch (error) { res.status(error.status || 500).json({ ok: false, error: error.status ? error.message : "Could not update kiosks." }); }
+  });
+
+  app.patch("/api/kiosk-assignments/:number", requireAuth, requireTabAccess("monitor"), async (req, res) => {
+    const number = Number(req.params.number);
+    const { userId, enabled } = req.body ?? {};
+    if (number > 30) return res.status(400).json({ ok: false, error: "This system can only handle 30 kiosks. Use kiosk IDs 001–030." });
+    if (!Number.isInteger(number) || number < 1 || number > 30 ||
+        (enabled !== undefined && typeof enabled !== "boolean") ||
+        (enabled === undefined && userId !== null && (!Number.isInteger(userId) || userId < 1))) {
+      return res.status(400).json({ ok: false, error: "Provide a valid kiosk and taster or enabled state." });
     }
     try {
-      const [result] = await pool.query("UPDATE users SET kiosk_number = ? WHERE user_id = ? AND role = 'tester'", [number, req.params.userId]);
-      if (!result.affectedRows) return res.status(404).json({ ok: false, error: "Tester not found." });
-      return res.json({ ok: true, kioskNumber: number });
+      const result = await mutateKiosk(pool, { number, userId: enabled === undefined ? userId : null, enabled });
+      if (enabled === undefined && userId === null) {
+        for (const id of result.affected) {
+          await endLiveSessionsForUser(pool, id, "user-left");
+          removeTesterFromRooms(id);
+        }
+      }
+      await publishKioskAccess(result.affected);
+      res.json({ ok: true });
+    } catch (error) { res.status(error.status || 500).json({ ok: false, error: error.status ? error.message : "Could not update kiosk." }); }
+  });
+
+  app.delete("/api/kiosk-assignments/:number", requireAuth, requireTabAccess("monitor"), async (req, res) => {
+    const number = Number(req.params.number);
+    if (!Number.isInteger(number) || number < 1 || number > 30) return res.status(400).json({ ok: false, error: "Use kiosk IDs 001–030." });
+    try {
+      const result = await mutateKiosk(pool, { number, remove: true });
+      invalidateAccessCache();
+      for (const userId of result.affected) {
+        await endLiveSessionsForUser(pool, userId, "user-left");
+        removeTesterFromRooms(userId);
+      }
+      await publishKioskAccess(result.affected);
+      res.json({ ok: true });
+    } catch (error) { res.status(error.status || 500).json({ ok: false, error: error.status ? error.message : "Could not delete kiosk." }); }
+  });
+
+  app.post("/api/kiosks/emergency-stop", requireAuth, requireTabAccess("monitor"), async (_req, res) => {
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      await connection.query("UPDATE users SET access_revoked_at = NOW(), kiosk_number = CASE WHEN role = 'tester' THEN NULL ELSE kiosk_number END WHERE role <> 'admin'");
+      const [result] = await connection.query("UPDATE sessions SET status = 'pending', end_time = COALESCE(end_time, NOW()), admin_end_reason = 'emergency-stop' WHERE status = 'active'");
+      await connection.query("UPDATE testing_rooms SET status = 'completed', ended_at = NOW() WHERE status = 'active'");
+      await connection.commit();
+      invalidateAccessCache();
+      for (const userId of testerReconnectTimers.keys()) clearTesterReconnectTimer(userId);
+      sessionLastFrameActivity.clear();
+      io.emit("emergency-stop", { message: "A technical interruption has stopped all testing sessions and recordings. You will be signed out. Please wait for assistance before signing in again." });
+      for (const room of rooms.values()) for (const entry of room.values()) {
+        if (entry.status) entry.status = { ...entry.status, status: "completed" };
+      }
+      for (const socket of io.sockets.sockets.values()) {
+        if (socket.data.auth?.role !== 'admin') socket.disconnect(true);
+      }
+      res.json({ ok: true, interruptedSessions: result.affectedRows });
     } catch (error) {
-      return res.status(error.code === "ER_DUP_ENTRY" ? 409 : 500).json({ ok: false, error: error.code === "ER_DUP_ENTRY" ? "This kiosk number is already bound to another account." : "Could not bind kiosk." });
-    }
+      await connection.rollback();
+      console.error("Emergency stop failed:", error);
+      res.status(500).json({ ok: false, error: "Could not complete emergency stop. Please retry." });
+    } finally { connection.release(); }
+  });
+
+  app.post("/api/tester/end-session", requireAuth, async (req, res) => {
+    if (req.auth.role !== "tester") return res.status(403).json({ ok: false, error: "Taster account required." });
+    try {
+      const access = await getAccessRow(req.auth.id);
+      if (!access || (access.registry_enabled !== 0 && Number(access.camera_enabled) !== 0)) return res.status(403).json({ ok: false, error: "You can only end this session while your kiosk or camera is disabled." });
+      await endLiveSessionsForUser(pool, req.auth.id, "user-left");
+      removeTesterFromRooms(req.auth.id);
+      res.json({ ok: true });
+    } catch { res.status(500).json({ ok: false, error: "Could not end your session. Please retry." }); }
+  });
+
+  app.post("/api/users/:userId/kiosk-number/auto", requireAuth, requireTabAccess("monitor"), async (req, res) => {
+    try {
+      const result = await mutateKiosk(pool, { userId: Number(req.params.userId), auto: true });
+      await publishKioskAccess(result.affected);
+      res.json({ ok: true, kioskNumber: result.kioskNumber });
+    } catch (error) { res.status(error.status || 500).json({ ok: false, error: error.status ? error.message : "Could not assign kiosk." }); }
+  });
+
+  app.patch("/api/users/:userId/kiosk-number", requireAuth, requireTabAccess("monitor"), async (req, res) => {
+    const number = req.body?.kioskNumber;
+    if (number !== null && (!Number.isInteger(number) || number < 1 || number > 30)) return res.status(400).json({ ok: false, error: "This system can only handle 30 kiosks. Use kiosk IDs 001–030." });
+    try {
+      const result = await mutateKiosk(pool, { userId: Number(req.params.userId), number });
+      await publishKioskAccess(result.affected);
+      res.json({ ok: true, kioskNumber: result.kioskNumber });
+    } catch (error) { res.status(error.status || 500).json({ ok: false, error: error.status ? error.message : "Could not bind kiosk." }); }
   });
 
   // Admin-user management for the imported FaMiLis operator UI. These routes
@@ -1079,7 +1183,7 @@ async function start() {
   async function readPreferences() {
     const [[row]] = await pool.query("SELECT setting_value FROM app_settings WHERE setting_key = 'preferences'");
     if (!row) return DEFAULT_PREFERENCES;
-    try { const stored = typeof row.setting_value === "string" ? JSON.parse(row.setting_value) : row.setting_value; const roleTabAccess = { ...DEFAULT_PREFERENCES.roleTabAccess, ...(stored.roleTabAccess || {}) }; for (const role of stored.additionalRoles || []) roleTabAccess[role] ||= []; return { ...DEFAULT_PREFERENCES, ...stored, roleTabAccess, backup: { ...DEFAULT_PREFERENCES.backup, ...(stored.backup || {}) } }; }
+    try { const stored = typeof row.setting_value === "string" ? JSON.parse(row.setting_value) : row.setting_value; const roleTabAccess = { ...DEFAULT_PREFERENCES.roleTabAccess, ...(stored.roleTabAccess || {}) }; if (stored.operatorStatsDefaultApplied !== true) roleTabAccess.staff = [...new Set([...(roleTabAccess.staff || []), "stats"])]; for (const role of stored.additionalRoles || []) roleTabAccess[role] ||= []; return { ...DEFAULT_PREFERENCES, ...stored, roleTabAccess, backup: { ...DEFAULT_PREFERENCES.backup, ...(stored.backup || {}) } }; }
     catch { return DEFAULT_PREFERENCES; }
   }
   async function hasRoleTabAccess(role, tab) {
@@ -1129,34 +1233,28 @@ async function start() {
       }
       if (lastKey === periodKey) return;
 
-      const [tableRows] = await pool.query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'");
-      const tables = {};
-      for (const row of tableRows) {
-        const name = String(Object.values(row)[0]);
-        const safeName = name.replaceAll("`", "``");
-        const [records] = await pool.query(`SELECT * FROM \`${safeName}\``);
-        tables[name] = records;
-      }
-      const files = [];
-      async function collectFiles(folder, prefix = "") {
-        for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
-          const absolute = path.join(folder, entry.name);
-          const relative = path.posix.join(prefix, entry.name);
-          if (absolute === localBackupDirectory) continue; // never put older backups inside a new one
-          if (entry.isDirectory()) await collectFiles(absolute, relative);
-          else if (entry.isFile()) files.push({ path: relative, data: (await fs.promises.readFile(absolute)).toString("base64") });
-        }
-      }
-      await collectFiles(uploadsRoot);
-      const archive = gzipSync(Buffer.from(JSON.stringify({ createdAt: now.toISOString(), tables, uploads: files })));
+      await fs.promises.mkdir(localBackupDirectory, { recursive: true });
       const stamp = now.toISOString().replace(/[:.]/g, "-");
-      if (preferences.backup.destination === "cloud") {
-        const response = await fetch(preferences.backup.cloudUrl, { method: "PUT", headers: { "Content-Type": "application/gzip" }, body: archive });
-        if (!response.ok) throw new Error(`Cloud upload returned HTTP ${response.status}.`);
-      } else {
-        await fs.promises.mkdir(localBackupDirectory, { recursive: true });
-        await fs.promises.writeFile(path.join(localBackupDirectory, `familis-${stamp}.json.gz`), archive);
-      }
+      const archivePath = path.join(localBackupDirectory, `familis-${stamp}.json.gz`);
+      const temporaryPath = `${archivePath}.partial`;
+      console.log(`Starting scheduled backup for ${periodKey} (streaming).`);
+      try {
+        await writeBackupArchive({ pool, uploadsRoot, excludedDirectory: localBackupDirectory,
+          outputPath: temporaryPath, createdAt: now.toISOString() });
+        if (preferences.backup.destination === "cloud") {
+          const { size } = await fs.promises.stat(temporaryPath);
+          const body = fs.createReadStream(temporaryPath);
+          try {
+            const response = await fetch(preferences.backup.cloudUrl, { method: "PUT",
+              headers: { "Content-Type": "application/gzip", "Content-Length": String(size) },
+              body, duplex: "half", signal: AbortSignal.timeout(300_000) });
+            await response.body?.cancel();
+            if (!response.ok) throw new Error(`Cloud upload returned HTTP ${response.status}.`);
+          } finally { body.destroy(); }
+        } else {
+          await fs.promises.rename(temporaryPath, archivePath);
+        }
+      } finally { await fs.promises.rm(temporaryPath, { force: true }); }
       await pool.query("INSERT INTO app_settings (setting_key, setting_value) VALUES ('backup_last_run', ?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)", [JSON.stringify(periodKey)]);
       console.log(`Scheduled ${preferences.backup.destination} backup completed for ${periodKey}.`);
     } catch (error) { console.error("Scheduled backup failed:", error?.message || error); }
@@ -1180,7 +1278,7 @@ async function start() {
         tester: (Array.isArray(accessInput.tester) ? accessInput.tester : DEFAULT_PREFERENCES.roleTabAccess.tester).filter(tab=>grantableTabs.has(tab)),
       };
       for (const role of additionalRoles) roleTabAccess[role] = (Array.isArray(accessInput[role]) ? accessInput[role] : []).filter(tab=>grantableTabs.has(tab));
-      const saved = { ...DEFAULT_PREFERENCES, ...p, consent: Object.fromEntries(consentEntries), roleTabAccess, frameRetentionDays: Number(p.frameRetentionDays), additionalRoles, backup: { ...DEFAULT_PREFERENCES.backup, ...p.backup } };
+      const saved = { ...DEFAULT_PREFERENCES, ...p, operatorStatsDefaultApplied: true, consent: Object.fromEntries(consentEntries), roleTabAccess, frameRetentionDays: Number(p.frameRetentionDays), additionalRoles, backup: { ...DEFAULT_PREFERENCES.backup, ...p.backup } };
       await pool.query("INSERT INTO app_settings (setting_key, setting_value) VALUES ('preferences', ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)",[JSON.stringify(saved)]);
       const consentVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(saved.consent)).digest("hex").slice(0, 12)}`;
       return res.json({ok:true,preferences:saved,consentVersion});
@@ -1343,22 +1441,9 @@ async function start() {
     }
   });
 
-  // Admin-only kiosk/camera switches for a tester account. Enforcement lives on the
+  // Facilitator kiosk/camera switches for a tester account. Enforcement lives on the
   // server (sessions/start, frames, room validation, socket join), not just in the UI.
-  const saveAnnouncement = async (req, res, body) => {
-    try {
-      const result = await queueAnnouncement(pool, Number(req.auth.id), body);
-      void dispatchAnnouncements();
-      return res.json({ ok: true, ...result });
-    } catch (error) {
-      return res.status(error.code ? 500 : 400).json({ ok: false, error: error.code ? "Could not queue announcement." : error.message });
-    }
-  };
-  app.post("/api/users/:userId/announcement", requireAuth, requireAdmin, (req, res) =>
-    saveAnnouncement(req, res, { message: req.body?.message, recipientIds: [Number(req.params.userId)] }));
-  app.post("/api/announcements", requireAuth, requireAdmin, (req, res) => saveAnnouncement(req, res, req.body));
-
-  app.patch("/api/users/:userId/kiosk-controls", requireAuth, requireAdmin, async (req, res) => {
+  app.patch("/api/users/:userId/kiosk-controls", requireAuth, requireTabAccess("monitor"), async (req, res) => {
     const userId = Number.parseInt(req.params.userId, 10);
     if (!Number.isFinite(userId)) return res.status(400).json({ ok: false, error: "Invalid user id." });
     const { kioskEnabled, cameraEnabled } = req.body ?? {};
@@ -1367,24 +1452,24 @@ async function start() {
       return res.status(400).json({ ok: false, error: "Provide kioskEnabled and/or cameraEnabled as booleans." });
     }
     try {
-      const [[target]] = await pool.query("SELECT role, kiosk_enabled, camera_enabled FROM users WHERE user_id = ?", [userId]);
+      const target = await getAccessRow(userId);
       if (!target) return res.status(404).json({ ok: false, error: "User not found." });
       if (target.role !== "tester") return res.status(400).json({ ok: false, error: "Kiosk controls apply to tester accounts only." });
       const nextKiosk = kioskEnabled ?? Boolean(target.kiosk_enabled);
       const nextCamera = cameraEnabled ?? Boolean(target.camera_enabled);
-      await pool.query("UPDATE users SET kiosk_enabled = ?, camera_enabled = ? WHERE user_id = ?", [nextKiosk ? 1 : 0, nextCamera ? 1 : 0, userId]);
-      invalidateAccessCache(userId);
-      let ended = { sessionIds: [], notified: false };
-      if (!nextKiosk || !nextCamera) {
-        ended = await endLiveSessionsForUser(pool, userId, !nextKiosk ? "kiosk-disabled" : "camera-disabled");
+      if (kioskEnabled !== undefined) {
+        if (target.kiosk_number == null) return res.status(409).json({ ok: false, error: "Assign a kiosk first." });
+        await mutateKiosk(pool, { number: Number(target.kiosk_number), enabled: nextKiosk });
       }
-      if (!nextKiosk) removeTesterFromRooms(userId);
+      await pool.query("UPDATE users SET camera_enabled = ? WHERE user_id = ?", [nextCamera ? 1 : 0, userId]);
+      invalidateAccessCache(userId);
+      // Disabling access pauses capture; preserve the active session and its ratings.
       const sockets = testerSockets(userId);
       for (const s of sockets) s.emit("kiosk-controls-changed", { kioskEnabled: nextKiosk, cameraEnabled: nextCamera });
       io.to(ADMIN_PRESENCE_ROOM).emit("kiosk-controls-updated", { testerId: userId, kioskEnabled: nextKiosk, cameraEnabled: nextCamera });
       return res.json({
         ok: true, kioskEnabled: nextKiosk, cameraEnabled: nextCamera,
-        endedSessions: ended.sessionIds.length, notified: sockets.length > 0,
+        endedSessions: 0, notified: sockets.length > 0,
       });
     } catch (err) {
       console.error("PATCH /api/users/:userId/kiosk-controls error:", err);
@@ -1392,8 +1477,8 @@ async function start() {
     }
   });
 
-  // Admin-only: end a tester's live recording session (stored as incomplete).
-  app.post("/api/users/:userId/end-session", requireAuth, requireAdmin, async (req, res) => {
+  // Facilitators can end a taster's live recording session (stored as incomplete).
+  app.post("/api/users/:userId/end-session", requireAuth, requireTabAccess("monitor"), async (req, res) => {
     const userId = Number.parseInt(req.params.userId, 10);
     if (!Number.isFinite(userId)) return res.status(400).json({ ok: false, error: "Invalid user id." });
     try {
@@ -1769,7 +1854,7 @@ async function start() {
     try {
       const [[profile]] = await pool.query("SELECT username, email, contact_number AS contactNumber, kiosk_number AS kioskNumber FROM users WHERE user_id = ?", [req.auth.id]);
       const [history] = await pool.query(`SELECT s.session_id AS id, f.name AS foodName, s.kiosk_number_snapshot AS kioskNumber,
-        tr.room_code AS sessionCode, s.start_time AS startedAt, s.end_time AS endedAt,
+        s.admin_end_reason AS interruptionReason, tr.room_code AS sessionCode, s.start_time AS startedAt, s.end_time AS endedAt,
         CASE WHEN s.admin_end_reason IS NOT NULL THEN 'incomplete'
           WHEN sr.session_id IS NOT NULL THEN 'completed'
           WHEN s.status = 'active' THEN 'active' ELSE 'incomplete' END AS status,
@@ -1797,9 +1882,10 @@ async function start() {
     }
   });
 
-  app.post("/api/logout", (req, res) => {
+  app.post("/api/logout", async (req, res) => {
     const testerId = Number(req.auth?.id);
     if (req.auth?.role === "tester" && Number.isFinite(testerId)) {
+      try { await releaseKioskUser(testerId, { unbind: true }); } catch (error) { return res.status(500).json({ ok: false, error: "Could not release your kiosk. Please retry logout." }); }
       const pendingPresenceRemoval = testerPresenceDisconnectTimers.get(testerId);
       if (pendingPresenceRemoval) clearTimeout(pendingPresenceRemoval);
       testerPresenceDisconnectTimers.delete(testerId);
@@ -1838,7 +1924,9 @@ async function start() {
         const preferences = await readPreferences();
         const hasTab = preferences.roleTabAccess?.[req.auth.role]?.includes(permissionTab);
         const canReadFoodsForStats = routePath === "/foods" && req.method === "GET" && preferences.roleTabAccess?.[req.auth.role]?.includes("stats");
-        if (!hasTab && !canReadFoodsForStats) {
+        const canManageFoodSessions = routePath.startsWith("/testing-rooms") && preferences.roleTabAccess?.[req.auth.role]?.includes("food");
+        const canReadMonitorFrames = /^\/sessions\/\d+\/(latest-frame|status)$/.test(routePath) && req.method === "GET" && preferences.roleTabAccess?.[req.auth.role]?.includes("monitor");
+        if (!hasTab && !canReadFoodsForStats && !canManageFoodSessions && !canReadMonitorFrames) {
           return res.status(403).json({ ok: false, error: "Your role does not have access to this tab." });
         }
       } catch (err) {
@@ -1847,6 +1935,9 @@ async function start() {
       }
     }
 
+    if (req.auth.role === "tester" && req.method === "POST" && /^\/sessions\/\d+\/survey$/.test(routePath) && !req.access?.kioskEnabled) {
+      return res.status(403).json({ ok: false, error: "Your kiosk must be enabled to submit ratings." });
+    }
     const sessionMatch = routePath.match(/^\/sessions\/(\d+)(?:\/(frames|stop|survey))?$/);
     if (sessionMatch && req.auth.role !== "admin") {
       try {
@@ -2237,7 +2328,7 @@ async function start() {
     try {
       const [rows] = await pool.query(
         `SELECT s.session_id, s.food_id, fp.name AS food_name, fp.category AS food_category, fp.image_url AS food_image_url,
-                s.start_time, s.end_time, s.status, s.invalidated_at, COUNT(fl.frame_log_id) AS frame_count,
+                s.start_time, s.end_time, s.status, s.admin_end_reason, s.invalidated_at, COUNT(fl.frame_log_id) AS frame_count,
                 AVG(fl.confidence_score) AS mean_confidence, sr.final_overall_rating
          FROM sessions s LEFT JOIN food_products fp ON fp.food_id = s.food_id
          LEFT JOIN frame_logs fl ON fl.session_id = s.session_id
@@ -2250,7 +2341,7 @@ async function start() {
         id: Number(row.session_id), foodId: row.food_id == null ? null : Number(row.food_id),
         foodName: row.food_name == null ? null : String(row.food_name), foodCategory: row.food_category == null ? null : String(row.food_category),
         foodImageUrl: row.food_image_url == null ? null : String(row.food_image_url),
-        startTime: toIsoOrNull(row.start_time), endTime: toIsoOrNull(row.end_time), status: String(row.status),
+        startTime: toIsoOrNull(row.start_time), endTime: toIsoOrNull(row.end_time), status: String(row.status), interruptionReason: row.admin_end_reason,
         frameCount: Number(row.frame_count ?? 0), meanConfidence: row.mean_confidence == null ? null : Number(row.mean_confidence),
         invalidatedAt: toIsoOrNull(row.invalidated_at), hasConsent: true, hasSurvey: row.final_overall_rating != null,
         survey: row.final_overall_rating == null ? null : { color: null, flavorAroma: null, saltSweet: null, texture: null, overall: Number(row.final_overall_rating) },
@@ -2861,7 +2952,7 @@ async function start() {
       foodName: String(row.food_name),
       foodCategory: String(row.food_category ?? ""),
       foodImageUrl: row.food_image_url == null ? null : String(row.food_image_url),
-      status: String(row.status),
+      status: String(row.status), interruptionReason: row.admin_end_reason,
       createdBy: Number(row.created_by),
       createdAt: toIsoOrNull(row.created_at),
       endedAt: toIsoOrNull(row.ended_at),
@@ -2951,6 +3042,7 @@ async function start() {
         error: "Select an active food test and enter its six-digit room code.",
       });
     }
+    if (req.auth.role === "tester" && req.access?.kioskNumber == null) return res.status(403).json({ ok: false, code: "KIOSK_UNASSIGNED", error: "Ask an administrator or operator to assign your account to a kiosk." });
     if (req.auth.role === "tester" && !req.access?.kioskEnabled) {
       return res.status(403).json({ ok: false, code: "KIOSK_DISABLED", error: "This kiosk was disabled by an administrator." });
     }
@@ -3157,11 +3249,16 @@ async function start() {
       return res.status(400).json({ ok: false, error: "userId, foodId, and optional participantId/kioskId are required." });
     }
     if (req.auth.role === "tester") {
+      if (req.access?.kioskNumber == null) return res.status(403).json({ ok: false, code: "KIOSK_UNASSIGNED", error: "Your account is not assigned to a kiosk." });
       if (!req.access?.kioskEnabled) return res.status(403).json({ ok: false, code: "KIOSK_DISABLED", error: "This kiosk was disabled by an administrator." });
       if (!req.access?.cameraEnabled) return res.status(403).json({ ok: false, code: "CAMERA_DISABLED", error: "Recording is disabled for this kiosk by an administrator." });
     }
 
     try {
+      const targetAccess = await getAccessRow(uId);
+      if (targetAccess?.role === "tester" && (targetAccess.kiosk_number == null || !targetAccess.kiosk_enabled)) {
+        return res.status(403).json({ ok: false, code: targetAccess.kiosk_number == null ? "KIOSK_UNASSIGNED" : "KIOSK_DISABLED", error: "The taster must be assigned to an enabled kiosk before starting." });
+      }
       if (req.auth.role === "tester") {
         const [[participant]] = await pool.query(
           "SELECT participant_id FROM participants WHERE LOWER(email) = LOWER(?) LIMIT 1",
@@ -3343,7 +3440,7 @@ async function start() {
           participantId: row.participant_id == null ? null : Number(row.participant_id),
           foodId: Number(row.food_id),
           roomCode: row.room_code == null ? null : String(row.room_code),
-          status: String(row.status),
+          status: String(row.status), interruptionReason: row.admin_end_reason,
           startTime: toIsoOrNull(row.start_time),
         },
         food: { name: String(row.food_name) },
@@ -3525,7 +3622,7 @@ async function start() {
         }
         if (sess.invalidated_at) return res.status(409).json({ ok: false, error: "Session was invalidated; recording is disabled." });
         if (req.auth.role === "tester" && (!req.access?.kioskEnabled || !req.access?.cameraEnabled)) {
-          return res.status(403).json({ ok: false, code: "CAMERA_DISABLED", error: "Recording is disabled for this kiosk by an administrator." });
+          return res.status(403).json({ ok: false, code: !req.access?.kioskEnabled ? "KIOSK_DISABLED" : "CAMERA_DISABLED", error: "Recording is disabled for this kiosk by an administrator." });
         }
         // Frame traffic also renews the shared deadline, including legacy recording pages.
         const serverNow = Date.now();
@@ -3801,8 +3898,8 @@ async function start() {
   });
 
   // A low-bandwidth monitoring fallback for networks that block direct WebRTC.
-  // Frame files remain protected by the existing admin-only uploads middleware.
-  app.get("/api/sessions/:sessionId/latest-frame", requireAdmin, async (req, res) => {
+  // Frame files require statistics or monitoring access.
+  app.get("/api/sessions/:sessionId/latest-frame", async (req, res) => {
     const sessionId = Number.parseInt(req.params.sessionId, 10);
     if (!Number.isFinite(sessionId)) {
       return res.status(400).json({ ok: false, error: "Invalid sessionId." });

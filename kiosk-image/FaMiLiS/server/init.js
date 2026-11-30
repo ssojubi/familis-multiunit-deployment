@@ -116,6 +116,8 @@ export async function initDb() {
   const schemaPath = path.resolve(__dirname, "../server_database/schema.sql");
   const schemaSql = await readFile(schemaPath, "utf8");
   await pool.query(schemaSql);
+  // Remove storage belonging to the retired messaging feature on existing installations.
+  await pool.query("DROP TABLE IF EXISTS tester_announcements");
   await pool.query(`CREATE TABLE IF NOT EXISTS app_settings (setting_key VARCHAR(100) PRIMARY KEY, setting_value JSON NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)`);
 
   const participantColumns = [
@@ -154,6 +156,10 @@ export async function initDb() {
   await addColumnIfMissing(pool, "users", "kiosk_enabled", "TINYINT(1) NOT NULL DEFAULT 1");
   await addColumnIfMissing(pool, "users", "camera_enabled", "TINYINT(1) NOT NULL DEFAULT 1");
   await addColumnIfMissing(pool, "users", "kiosk_number", "INT UNSIGNED NULL UNIQUE");
+  // Retire IDs outside the supported range without changing historical session snapshots.
+  await pool.query("UPDATE users SET kiosk_number = NULL WHERE kiosk_number NOT BETWEEN 1 AND 30");
+  await pool.query("DELETE FROM kiosk_assignments WHERE kiosk_number NOT BETWEEN 1 AND 30");
+  await pool.query("INSERT IGNORE INTO kiosk_assignments (kiosk_number, enabled) SELECT kiosk_number, kiosk_enabled FROM users WHERE kiosk_number IS NOT NULL");
   await addIndexIfMissing(
     pool,
     "sessions",

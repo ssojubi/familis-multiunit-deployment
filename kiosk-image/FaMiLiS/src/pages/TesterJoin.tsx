@@ -25,6 +25,14 @@ export default function TesterJoin() {
   const [initialContext] = useState(() =>
     captureTesterContext(location.search),
   );
+  const [access, setAccess] = useState<{ kioskNumber: number | null; kioskEnabled: boolean; kioskState: "enabled" | "disabled" | "unassigned" } | null>(null);
+  const [accessFailed, setAccessFailed] = useState(false);
+  const canJoin = access?.kioskState === "enabled" && access.kioskNumber != null;
+  const accessMessage = accessFailed ? "Could not check your kiosk assignment. Reconnecting…"
+    : !access ? "Checking your kiosk assignment…"
+    : access.kioskState === "disabled" ? "The admin has disabled your kiosk."
+    : access.kioskState === "unassigned" ? "Your account is not assigned to a kiosk. Ask an administrator or operator to assign you before starting."
+    : null;
   const [rooms, setRooms] = useState<ActiveTestingRoom[]>([]);
   const [foodId, setFoodId] = useState(
     initialContext.foodId ? Number(initialContext.foodId) : 0,
@@ -70,7 +78,23 @@ export default function TesterJoin() {
     return () => controller.abort();
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    async function refreshAccess() {
+      try {
+        const response = await fetch(`${API_BASE}/api/auth/me`, { credentials: "include", signal: controller.signal });
+        const data = await response.json();
+        if (!response.ok || !data.ok || !["enabled", "disabled", "unassigned"].includes(data.access?.kioskState)) throw new Error("Could not check kiosk assignment.");
+        if (!controller.signal.aborted) { setAccess(data.access); setAccessFailed(false); }
+      } catch { if (!controller.signal.aborted) { setAccess(null); setAccessFailed(true); } }
+    }
+    void refreshAccess();
+    const timer = window.setInterval(refreshAccess, 3000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, []);
+
   const handleJoin = async () => {
+    if (!canJoin) return;
     if (!foodId || !/^\d{6}$/.test(roomCode)) {
       setError("Select a food test and enter the six-digit session ID.");
       return;
@@ -118,7 +142,8 @@ export default function TesterJoin() {
             </h1>
           </div>
 
-          <div className="p-6 space-y-6">
+          {accessMessage && <p role="status" className="mx-6 mt-6 rounded-lg bg-gray-100 p-4 text-sm text-gray-600">{accessMessage}</p>}
+          <fieldset disabled={!canJoin} className={`p-6 space-y-6 ${canJoin ? "" : "opacity-40"}`}>
             <div>
               <h2 className="text-sm font-bold text-gray-900 mb-3">
                 Active food testing
@@ -197,12 +222,12 @@ export default function TesterJoin() {
             <button
               type="button"
               onClick={handleJoin}
-              disabled={joining || loading || rooms.length === 0}
+              disabled={!canJoin || joining || loading || rooms.length === 0}
               className="w-full bg-[#e8174a] hover:bg-[#c9143f] disabled:bg-gray-300 disabled:cursor-not-allowed text-white py-3 rounded-md text-sm font-semibold"
             >
               {joining ? "Checking Room..." : "Continue to Consent"}
             </button>
-          </div>
+          </fieldset>
         </div>
       </main>
     </TesterShell>

@@ -24,6 +24,7 @@ const ACTIVE_TESTER_SESSION_KEY = "familis.activeTesterRecording";
 const RECONNECT_TIMEOUT_MS = 90_000;
 
 type ServerToClientEvents = {
+  "emergency-stop": () => void;
   "session-reconnect-lease": (data: { sessionId: number; deadline: number; serverNow: number }) => void;
   "room-joined": () => void;
   "viewer-connected": (viewerId: string) => void;
@@ -32,7 +33,7 @@ type ServerToClientEvents = {
   "user-disconnected": (peerId: string) => void;
   "session-reconnect-expired": (data: { sessionId?: number }) => void;
   "session-ended-by-admin": (data: { sessionIds: number[]; reason: string }) => void;
-  "kiosk-controls-changed": (data: { kioskEnabled: boolean; cameraEnabled: boolean }) => void;
+  "kiosk-controls-changed": (data: { kioskEnabled: boolean; cameraEnabled: boolean; kioskNumber?: number | null }) => void;
   "room-error": (data: { error: string; code?: string }) => void;
   signal: (data: {
     from?: string;
@@ -98,6 +99,7 @@ export default function TesterSession() {
   const [sessionId, setSessionId] = useState<number | null>(null);
   const [message, setMessage] = useState<string>("Camera starting...");
   const [isRecording, setIsRecording] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
   const [frameCount, setFrameCount] = useState(0);
   const [foodName, setFoodName] = useState<string | undefined>(undefined);
@@ -125,8 +127,10 @@ export default function TesterSession() {
     captureTesterContext(window.location.search),
   );
 
-  const [controls, setControls] = useState({ kioskEnabled: true, cameraEnabled: true });
+  const [controls, setControls] = useState({ kioskEnabled: false, cameraEnabled: false });
+  const [controlsLoaded, setControlsLoaded] = useState(false);
   const controlsRef = useRef(controls);
+  const controlsReceivedRef = useRef(false);
   const cameraStateRef = useRef<CameraState | null>(null);
   const lastAdminEndRef = useRef(0);
 
@@ -144,6 +148,9 @@ export default function TesterSession() {
 
   // Called when an administrator ends the live session (or the server refuses frames).
   function handleAdminEnded(reason: string, endedSessionId?: number | null) {
+    if (reason === "camera-disabled") { applyControls({ ...controlsRef.current, cameraEnabled: false }); return; }
+    if (reason === "kiosk-disabled") { applyControls({ ...controlsRef.current, kioskEnabled: false }); return; }
+    if (reason === "user-left") { isRecordingRef.current = false; localStorage.removeItem(ACTIVE_TESTER_SESSION_KEY); stopCameraStream(); navigate("/tester-join", { replace: true }); return; }
     const endedId = endedSessionId ?? sessionIdRef.current;
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
@@ -159,29 +166,26 @@ export default function TesterSession() {
     setIsRecording(false);
     setSessionId(null);
     setStatus("ready");
-    if (reason === "camera-disabled" || reason === "kiosk-disabled") stopCameraStream();
-    setMessage(
-      reason === "camera-disabled"
-        ? "An administrator turned off your camera. Your recording was stopped and saved as incomplete. You can record again once the camera is turned back on."
-        : reason === "kiosk-disabled"
-          ? "An administrator disabled this kiosk. Your session was ended as incomplete. Taking you to the survey…"
-          : wasRecording
-            ? "An administrator ended your recording session. It was saved as incomplete. Taking you to the survey…"
-            : "Your recording session was ended by an administrator.",
-    );
-    // Camera off keeps the tester on this page so the camera can be turned back on and recording
-    // started again. Kiosk off and "End live session" move on to the survey, like a normal stop.
-    if (endedId != null && reason !== "camera-disabled") {
+    stopCameraStream();
+    setMessage(wasRecording
+      ? "An administrator ended your recording session. It was saved as incomplete. Taking you to the survey…"
+      : "Your recording session was ended by an administrator.");
+    if (endedId != null) {
       window.setTimeout(() => navigate("/tester-survey", { state: { sessionId: endedId } }), 1500);
     }
   }
 
-  function applyControls(next: { kioskEnabled: boolean; cameraEnabled: boolean }) {
+  function applyControls(next: { kioskEnabled: boolean; cameraEnabled: boolean; kioskNumber?: number | null }) {
+    if (next.kioskNumber === null) { stopCameraStream(); navigate("/tester-join", { replace: true }); return; }
+    const kioskRestored = controlsReceivedRef.current && !controlsRef.current.kioskEnabled && next.kioskEnabled;
+    const cameraRestored = controlsReceivedRef.current && !controlsRef.current.cameraEnabled && next.cameraEnabled;
+    const firstControls = !controlsReceivedRef.current;
+    controlsReceivedRef.current = true;
+    setControlsLoaded(true);
     controlsRef.current = next;
     setControls(next);
-    // Disabling the kiosk removed this browser from its room server-side; rejoin when it is back on
-    // so the admin sees this kiosk (and gets a fresh video offer) again.
-    if (!next.kioskEnabled) viewerIdsRef.current.clear();
+    // Keep the ratings mounted while paused; restore the camera when access returns.
+    if (!next.kioskEnabled) cleanupPeerConnection();
     else socketRef.current?.emit("join-room", roomId);
     const justEnded = Date.now() - lastAdminEndRef.current < 3000;
     if (!next.kioskEnabled || !next.cameraEnabled) {
@@ -189,19 +193,41 @@ export default function TesterSession() {
         setMessage(
           !next.kioskEnabled
             ? "This kiosk was disabled by an administrator. You cannot join rooms or record until it is re-enabled."
-            : "Recording was disabled by an administrator. You cannot start a session until it is re-enabled.",
+            : "The admin has disabled your camera",
         );
       }
       if (!next.kioskEnabled || !next.cameraEnabled) stopCameraStream();
     } else {
-      setMessage("Access restored. You can start a session when you're ready.");
-      void ensureCameraStream().catch(() => undefined);
+      if (isRecordingRef.current && (kioskRestored || cameraRestored)) setMessage("Your session has resumed. Continue your ratings below.");
+      else if (kioskRestored) setMessage("Access restored. You can start a session when you're ready.");
+      else if (firstControls || cameraRestored) setMessage("You can start a session when you're ready.");
+      void ensureCameraStream().then(() => {
+        if (isRecordingRef.current) viewerIdsRef.current.forEach(id => void publishCameraStream(id));
+      }).catch(() => undefined);
     }
   }
 
   const roomId = testerContext.roomId || "default-tester-room";
   const foodId = testerContext.foodId;
   const kioskId = getOrCreateBrowserKioskId(testerContext.kioskId);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadFood() {
+      try {
+        const response = await fetch(`${SESSIONS_API_BASE}/api/testing-rooms/active`, { credentials: "include", signal: controller.signal });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error("Could not load the food being tasted.");
+        const room = (data.rooms as { foodId: number; foodName: string }[]).find(item => Number(item.foodId) === Number(foodId));
+        if (!room?.foodName) throw new Error("This food test is no longer available. Ask the facilitator to check the session.");
+        if (!controller.signal.aborted) setFoodName(room.foodName);
+      } catch (error) {
+        if (!controller.signal.aborted) setStartError((error as Error).message);
+      }
+    }
+    void loadFood();
+    return () => controller.abort();
+  }, [foodId]);
 
   useEffect(() => {
     let disposed = false;
@@ -252,19 +278,6 @@ export default function TesterSession() {
 
     localStorage.setItem("kiosk_id", kioskId);
 
-    ensureCameraStream()
-      .then(() => {
-        if (disposed) return;
-        setMessage(isRecordingRef.current
-          ? "Session restored. Recording will continue under the same session."
-          : "Camera ready. Start whenever you're ready to taste.");
-      })
-      .catch((err) => {
-        if (disposed) return;
-        console.error("Camera error:", err);
-        setMessage("Camera access denied. Please allow camera access.");
-      });
-
     const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io(
       SOCKET_SERVER_URL,
       {
@@ -277,6 +290,7 @@ export default function TesterSession() {
 
     socket.on("connect", () => {
       if (disposed) return;
+      void refreshAccess();
       const wasReconnecting = reconnectDeadlineRef.current != null;
       if (wasReconnecting && isRecordingRef.current) {
         setMessage("Connection restored. Resuming camera and frame uploads…");
@@ -294,6 +308,7 @@ export default function TesterSession() {
       const wasReconnecting = reconnectDeadlineRef.current != null;
       clearReconnectCountdown();
       setStatus("recording");
+      setHasStarted(true);
       setIsRecording(true);
       if (wasReconnecting) setMessage("Connection restored. Recording continues.");
     });
@@ -350,20 +365,28 @@ export default function TesterSession() {
       cleanupPeerConnection(peerId);
     });
     socket.on("session-reconnect-expired", () => expireDisconnectedSession());
+    socket.on("emergency-stop", () => {
+      isRecordingRef.current = false;
+      if (intervalRef.current) clearInterval(intervalRef.current);
+      stopCameraStream();
+      cleanupPeerConnection();
+      localStorage.removeItem(ACTIVE_TESTER_SESSION_KEY);
+    });
     socket.on("session-ended-by-admin", ({ reason, sessionIds }) => handleAdminEnded(reason, sessionIds?.[0]));
     socket.on("kiosk-controls-changed", (next) => applyControls(next));
     socket.on("room-error", ({ code, error }) => {
       if (code === "KIOSK_DISABLED") applyControls({ kioskEnabled: false, cameraEnabled: controlsRef.current.cameraEnabled });
       else setMessage(error);
     });
-    void fetch("/api/auth/me", { credentials: "include" })
+    function refreshAccess() { return fetch("/api/auth/me", { credentials: "include" })
       .then((response) => (response.ok ? response.json() : null))
       .then((data) => {
         if (disposed || !data?.access) return;
-        const next = { kioskEnabled: Boolean(data.access.kioskEnabled), cameraEnabled: Boolean(data.access.cameraEnabled) };
-        if (!next.kioskEnabled || !next.cameraEnabled) applyControls(next);
+        const next = { kioskNumber: data.access.kioskNumber, kioskEnabled: Boolean(data.access.kioskEnabled), cameraEnabled: Boolean(data.access.cameraEnabled) };
+        applyControls(next);
       })
       .catch(() => undefined);
+    }
 
     const handleOffline = () => {
       if (isRecordingRef.current) {
@@ -431,7 +454,8 @@ export default function TesterSession() {
       sessionIdRef.current = recoveredId;
       isRecordingRef.current = true;
       setSessionId(recoveredId);
-      setFoodName(restoredFoodName);
+      setFoodName(current => restoredFoodName || current);
+      setHasStarted(true);
       setIsRecording(true);
       setStatus("recording");
       setMessage("Session restored. Reconnecting camera and frame uploads…");
@@ -444,7 +468,7 @@ export default function TesterSession() {
       if (socketRef.current?.connected) {
         socketRef.current.emit("tester-session-status", latestStatusRef.current);
       }
-      await ensureCameraStream();
+      if (controlsRef.current.kioskEnabled && controlsRef.current.cameraEnabled) await ensureCameraStream();
       if (!intervalRef.current) {
         void sendFrame();
         intervalRef.current = setInterval(sendFrame, FRAME_CAPTURE_MS);
@@ -460,6 +484,7 @@ export default function TesterSession() {
   }, []);
 
   async function ensureCameraStream(): Promise<MediaStream> {
+    if (!controlsRef.current.kioskEnabled || !controlsRef.current.cameraEnabled) throw new Error("Recording is disabled.");
     if (streamRef.current?.active) {
       return streamRef.current;
     }
@@ -478,6 +503,7 @@ export default function TesterSession() {
       reportCameraState("blocked");
       throw err;
     }
+    if (!controlsRef.current.kioskEnabled || !controlsRef.current.cameraEnabled) { stream.getTracks().forEach(track => track.stop()); throw new Error("Recording is disabled."); }
     streamRef.current = stream;
     reportCameraState("on");
     stream.getVideoTracks().forEach((track) =>
@@ -607,7 +633,7 @@ export default function TesterSession() {
       }
 
       const newSessionId = Number(json.session.id);
-      const newFoodName: string | undefined = json.food?.name ?? undefined;
+      const newFoodName: string | undefined = json.food?.name || foodName;
 
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
@@ -626,6 +652,7 @@ export default function TesterSession() {
         foodName: newFoodName,
       } satisfies StoredTesterRecording));
 
+      setHasStarted(true);
       setIsRecording(true);
       isRecordingRef.current = true;
       setStatus("recording");
@@ -667,6 +694,7 @@ export default function TesterSession() {
 
   const sendFrame = async () => {
     if (
+      !controlsRef.current.kioskEnabled || !controlsRef.current.cameraEnabled ||
       frameInFlightRef.current ||
       !isRecordingRef.current ||
       !sessionIdRef.current ||
@@ -713,9 +741,9 @@ export default function TesterSession() {
         if (body?.code === "CAMERA_DISABLED" || body?.code === "KIOSK_DISABLED") {
           applyControls({
             kioskEnabled: body.code !== "KIOSK_DISABLED",
-            cameraEnabled: false,
+            cameraEnabled: body.code === "KIOSK_DISABLED" ? controlsRef.current.cameraEnabled : false,
           });
-          handleAdminEnded(body.code === "KIOSK_DISABLED" ? "kiosk-disabled" : "camera-disabled");
+          if (body.code === "CAMERA_DISABLED") handleAdminEnded("camera-disabled");
           return;
         }
       }
@@ -761,13 +789,17 @@ export default function TesterSession() {
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
             <div className="p-6">
               <h1 className="text-2xl font-bold text-gray-900 mb-2">
-                Product Testing Session
+                Product Testing Session: {foodName || "Loading food…"}
               </h1>
-              <p className="text-gray-500 text-sm">Food: {foodName || "Selected food test"}</p>
+              <p className="text-gray-500 text-sm">Food: {foodName || "Loading food…"}</p>
               <p className="text-gray-500 text-sm">Session ID: {roomId}</p>
 
               <div className="mt-4 p-4 bg-gray-50 rounded-lg">
-                <p className="text-gray-700">{message}</p>
+                <p className="text-gray-700">{controlsLoaded && !controls.kioskEnabled
+                  ? "You cannot join rooms or record until it is re-enabled."
+                  : controlsLoaded && !controls.cameraEnabled
+                    ? "You cannot record your session until the camera is re-enabled. Please wait."
+                    : message}</p>
                 {status === "recording" && (
                   <p className="text-sm text-green-600 mt-2">
                     Frames captured: {frameCount}
@@ -776,15 +808,11 @@ export default function TesterSession() {
                 {startError && (
                   <p className="text-sm text-red-600 mt-2">{startError}</p>
                 )}
-                {startBlocked && (
-                  <p className="text-sm text-amber-700 mt-2">
-                    {!controls.kioskEnabled ? "This kiosk is disabled by an administrator." : "Recording is disabled by an administrator."}
-                  </p>
-                )}
               </div>
 
-              <div className="grid gap-6 lg:grid-cols-2 items-start">
-              <div className="mt-6 lg:sticky lg:top-6">
+              {controlsLoaded && (!controls.kioskEnabled || !controls.cameraEnabled) && <div role="status" className="my-6 rounded-lg bg-gray-100 p-10 text-center font-semibold text-gray-700">{!controls.kioskEnabled ? "The admin has disabled your kiosk." : "The admin has disabled your camera"}</div>}
+              <div className={!controls.kioskEnabled || !controls.cameraEnabled ? "hidden" : isRecording ? "grid gap-6 lg:grid-cols-2 items-start" : "w-full max-w-2xl mx-auto"}>
+              <div className={isRecording ? "mt-6 lg:sticky lg:top-6" : "mt-6"}>
                 <div className="relative bg-black rounded-lg overflow-hidden aspect-video">
                   <video
                     ref={videoRef}
@@ -809,6 +837,16 @@ export default function TesterSession() {
               </div>
 
               <div className="mt-6 flex gap-4">
+                {(controlsLoaded && (!controls.kioskEnabled || !controls.cameraEnabled)) && <button type="button" className="rounded-lg border border-red-200 px-4 py-3 text-sm font-semibold text-red-700" onClick={async () => {
+                  try {
+                    const response = await fetch(`${SESSIONS_API_BASE}/api/tester/end-session`, { method: "POST", credentials: "include" });
+                    const data = await response.json();
+                    if (!response.ok || !data.ok) throw new Error(data.error || "Could not end session.");
+                    stopCameraStream();
+                    localStorage.removeItem(ACTIVE_TESTER_SESSION_KEY);
+                    navigate("/tester-join", { replace: true });
+                  } catch (error) { setStartError((error as Error).message); }
+                }}>End this session</button>}
                 {!isRecording ? (
                   <button
                     type="button"
@@ -822,9 +860,9 @@ export default function TesterSession() {
                   >
                     {isStarting ? "Starting..." : "▶ Start Session"}
                   </button>
-                ) : (
+                ) : controlsLoaded && controls.kioskEnabled && controls.cameraEnabled ? (
                   <p className="text-sm text-gray-600">Complete the ratings below, then end your session.</p>
-                )}
+                ) : null}
               </div>
             </div>
           </div>

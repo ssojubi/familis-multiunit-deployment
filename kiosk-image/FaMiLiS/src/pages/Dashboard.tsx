@@ -206,11 +206,16 @@ export default function Dashboard() {
     }
   };
   useEffect(() => { void loadRooms(); }, []);
+  useEffect(() => {
+    const clearRooms = () => { setRooms([]); setRoomsReady(true); };
+    window.addEventListener("familis:emergency-stop", clearRooms);
+    return () => window.removeEventListener("familis:emergency-stop", clearRooms);
+  }, []);
 
   const toggleFoodRoom = async (food: Food) => {
     if (!roomsReady || roomMutationRef.current) return;
     const room = rooms.find((item) => item.foodId === food.id);
-    if (room && !window.confirm(`Deactivate room ${room.roomCode} for ${food.name}? New testers will no longer be able to join.`)) return;
+    if (room && !window.confirm(`Deactivate session ${room.roomCode} for ${food.name}? New testers will no longer be able to join.`)) return;
     roomMutationRef.current = true;
     setRoomBusy(food.id);
     setRoomError(null);

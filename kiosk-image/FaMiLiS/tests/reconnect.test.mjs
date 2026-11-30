@@ -65,6 +65,7 @@ test('stale survey presence cannot remove a recording peer', () => {
   run(handler(monitor, 'tester-presence-snapshot'), {
     socket: { on: (name, callback) => handlers[name] = callback },
     setTesterPresence: value => presence = value,
+    setTesterAccounts: update => { const accounts = update([{ id: 2 }, { id: 3 }]); assert.equal(accounts[0].online, true); assert.equal(accounts[1].online, false); },
     sessionStatusByPeerRef: { current: new Map([['live', { testerId: 2, status: 'recording' }]]) },
     removeKiosk() { assert.fail('presence must not destroy a recording'); },
   });
@@ -81,6 +82,7 @@ test('tester restores recording only after a matching server lease', () => {
     clearReconnectCountdown: () => states.push('clear'),
     setStatus: value => states.push(value), setIsRecording: value => states.push(value),
     setMessage: value => states.push(value),
+    setHasStarted: value => assert.equal(value, true),
   };
   run(handler(tester, 'session-reconnect-lease'), context);
   handlers['session-reconnect-lease']({ sessionId: 6, deadline: 100000, serverNow: 10000 });

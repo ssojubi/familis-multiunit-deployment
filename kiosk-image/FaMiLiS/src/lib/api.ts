@@ -34,7 +34,14 @@ export function clearToken(): void {
   }
 }
 
+let emergencyInterruptionPending = false;
+
+export function setEmergencyInterruptionPending(pending: boolean): void {
+  emergencyInterruptionPending = pending;
+}
+
 function clearSessionAndRedirect(): void {
+  if (emergencyInterruptionPending) return;
   try {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
@@ -67,6 +74,14 @@ export async function apiFetch(path: string, options: RequestInit = {}): Promise
   });
   if (res.status === 401) {
     clearSessionAndRedirect();
+  }
+  // Gateways return plain text or HTML when no application backend is ready.
+  // Do not let callers turn that outage into a misleading JSON.parse error.
+  if (!res.ok && !res.headers.get("content-type")?.toLowerCase().includes("json")) {
+    if ([502, 503, 504].includes(res.status)) {
+      throw new Error("The server is temporarily unavailable. Please wait a moment, then try again.");
+    }
+    throw new Error(`The server could not complete the request (HTTP ${res.status}). Please try again.`);
   }
   return res;
 }

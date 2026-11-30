@@ -156,7 +156,7 @@ export function PageHeader({
   const role = getStoredRole();
   const user = getStoredUser();
   const active = useActiveNav();
-  const [roleTabAccess, setRoleTabAccess] = useState<Record<string, string[]>>({ staff: ["food", "participants"], tester: [] });
+  const [roleTabAccess, setRoleTabAccess] = useState<Record<string, string[]>>({ staff: ["food", "participants", "monitor", "stats"], tester: [] });
   useEffect(() => {
     if (!role || role === "admin" || shell === "tester") return;
     const controller = new AbortController();

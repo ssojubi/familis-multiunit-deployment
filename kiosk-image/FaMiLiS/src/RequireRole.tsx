@@ -63,9 +63,9 @@ export function RequireTabAccess() {
   if (!access) return <div className="min-h-screen grid place-items-center text-sm text-gray-500">Checking tab access…</div>;
   const roleTabs = (access[role] || []).filter(tab => tab !== "users"); // users tab is administrator-only
   if (roleTabs.includes(currentTab)) return <Outlet />;
-  const fallbackTab = roleTabs.find(tab => ["participants", "stats", "monitor", "users", "preferences"].includes(tab));
+  const fallbackTab = roleTabs.find(tab => ["food", "participants", "stats", "monitor", "preferences"].includes(tab));
   if (fallbackTab) {
-    const fallbackPath: Record<string, string> = { participants: "/participants", stats: "/dashboard?tab=stats", monitor: "/video-monitoring", users: "/admin/users", preferences: "/admin/preferences" };
+    const fallbackPath: Record<string, string> = { food: "/dashboard", participants: "/participants", stats: "/dashboard?tab=stats", monitor: "/video-monitoring", users: "/admin/users", preferences: "/admin/preferences" };
     return <Navigate to={fallbackPath[fallbackTab]} replace />;
   }
   if (isAdminRole(role)) return <div className="min-h-screen grid place-items-center p-6 text-center text-sm text-gray-600">This role has no operator tabs assigned. Ask an administrator to update its access in Preferences.</div>;

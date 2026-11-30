@@ -146,7 +146,7 @@ export function FoodCard({
       <div className="border-t border-gray-200 px-4 py-3 space-y-2">
         <p className="text-sm text-gray-700">{!roomReady ? "Room status unavailable" : roomCode ? `Active room: ${roomCode}` : "Room inactive"}</p>
         <button type="button" onClick={onToggleRoom} disabled={!roomReady || roomDisabled} className="w-full rounded-[10px] border border-[#e8174a] px-3 py-2 text-sm font-semibold text-[#e8174a] hover:bg-pink-50 disabled:opacity-40 disabled:cursor-not-allowed">
-          {roomBusy ? "Updating room…" : roomCode ? "Deactivate Room" : "Activate Room"}
+          {roomBusy ? "Updating room…" : roomCode ? "Deactivate Session" : "Activate Room"}
         </button>
       </div>
       <div className="border-t border-gray-200 px-4 py-3 flex items-center gap-2">

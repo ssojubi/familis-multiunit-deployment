@@ -2,6 +2,7 @@ import { API_BASE } from "../../lib/api";
 import { InfoTip } from "../InfoTip";
 
 export type ParticipantSessionRow = {
+  interruptionReason?: string | null;
   id: number;
   sessionCode?: string | null;
   kioskNumber?: number | null;
@@ -126,11 +127,12 @@ export function ParticipantSessionTable({
                 <td className="px-3 py-3 text-xs text-gray-600">{formatDate(session.endTime)}</td>
                 <td className="px-3 py-3">
                   <span
-                    className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold ${statusClasses(
+                    className={`inline-flex whitespace-nowrap items-center px-2.5 py-1 rounded-full text-[11px] font-semibold ${statusClasses(
                       session.status
                     )}`}
+                    title={session.interruptionReason === "emergency-stop" ? "Incomplete — stopped with the emergency button" : undefined}
                   >
-                    {formatStatus(session.status)}
+                    {session.interruptionReason === "emergency-stop" ? "Emergency stop" : formatStatus(session.status === "pending" ? "incomplete" : session.status)}
                   </span>
                 </td>
                 <td className="px-3 py-3">

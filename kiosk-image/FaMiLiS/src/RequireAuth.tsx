@@ -8,8 +8,8 @@ import {
 import { useEffect, useState } from "react";
 import { useRef } from "react";
 import { io, type Socket } from "socket.io-client";
-import TesterAnnouncement, { type Announcement } from "./components/TesterAnnouncement";
 import { getSocketUrl } from "./apiConfig";
+import { setEmergencyInterruptionPending } from "./lib/api";
 import { captureTesterContext } from "./testerContext";
 
 export const FAMILIS_USER_KEY = "familis.user";
@@ -139,8 +139,21 @@ export function hasStoredUser(): boolean {
 
 type PresenceStage = "logged_in" | "consent_pending" | "ready" | "survey" | "profile" | "history";
 
+function EmergencyListener({ onInterrupt }: { onInterrupt: (message: string) => void }) {
+  useEffect(() => {
+    const socket = io(getSocketUrl(), { withCredentials: true });
+    socket.on("emergency-stop", ({ message }: { message: string }) => {
+      window.dispatchEvent(new Event("familis:emergency-stop"));
+      if (getStoredRole() === "admin") return;
+      setEmergencyInterruptionPending(true);
+      onInterrupt(message);
+    });
+    return () => { socket.disconnect(); };
+  }, [onInterrupt]);
+  return null;
+}
+
 function TesterPresence() {
-  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const location = useLocation();
   const navigate = useNavigate();
   const navigateRef = useRef(navigate);
@@ -187,9 +200,7 @@ function TesterPresence() {
     socketRef.current = socket;
     const publish = () => socket.emit("tester-presence-update", latestRef.current);
     socket.on("connect", publish);
-    socket.on("admin-announcement", (announcement: Announcement) => {
-      setAnnouncements(current => current.some(item => item.id === announcement.id) ? current : [...current, announcement]);
-    });
+;
     // An administrator deleted, deactivated, or reset this account: sign out here too.
     const endSession = () => performLogout(navigateRef.current, { clearSession: true });
     socket.on("access-revoked", endSession);
@@ -210,10 +221,7 @@ function TesterPresence() {
     }
   }, [pathname, location.search, stage, roomCode]);
 
-  return <TesterAnnouncement announcement={announcements[0] ?? null} onDismiss={() => {
-    if (announcements[0]) socketRef.current?.emit("announcement-dismissed", { id: announcements[0].id });
-    setAnnouncements(current => current.slice(1));
-  }} />;
+  return null;
 }
 
 /**
@@ -221,6 +229,8 @@ function TesterPresence() {
  * refreshes the small client-side role cache used by nested route guards.
  */
 export default function RequireAuth() {
+  const navigate = useNavigate();
+  const [interruption, setInterruption] = useState<string | null>(null);
   const location = useLocation();
   const [state, setState] = useState<"checking" | "authenticated" | "anonymous">("checking");
   const [role, setRole] = useState<string | null>(null);
@@ -253,8 +263,20 @@ export default function RequireAuth() {
   }
   return (
     <>
-      {role === "tester" ? <TesterPresence /> : null}
-      <Outlet />
+      <EmergencyListener onInterrupt={setInterruption} />
+      {interruption ? <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4" role="alertdialog" aria-modal="true" aria-labelledby="interruption-title" aria-describedby="interruption-message">
+        <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl">
+          <h2 id="interruption-title" className="text-xl font-bold text-gray-900">Technical interruption</h2>
+          <p id="interruption-message" className="my-4 text-gray-700">{interruption}</p>
+          <div className="flex justify-end"><button autoFocus className="rounded-lg bg-[#e8174a] px-5 py-2 font-semibold text-white" onClick={() => {
+            setEmergencyInterruptionPending(false);
+            performLogout(navigate, { clearSession: true });
+          }}>Okay</button></div>
+        </div>
+      </div> : <>
+        {role === "tester" ? <TesterPresence /> : null}
+        <Outlet />
+      </>}
     </>
   );
 }
