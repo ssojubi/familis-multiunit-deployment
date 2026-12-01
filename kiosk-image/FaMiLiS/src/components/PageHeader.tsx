@@ -134,6 +134,8 @@ interface PageHeaderProps {
    * `minimal` — brand strip + collapse only (e.g. Login).
    */
   shell?: "full" | "minimal" | "tester";
+  /** Hide the dashboard destination on pages that are intentionally self-contained. */
+  hideDashboardNav?: boolean;
   onLogoClick?: () => void;
   logoAriaLabel?: string;
   /** When set, renders a thin top bar above page content (collapsed flows). */
@@ -146,6 +148,7 @@ export function PageHeader({
   children,
   variant = "expanded",
   shell = "full",
+  hideDashboardNav = false,
   onLogoClick,
   logoAriaLabel,
   backLabel,
@@ -192,7 +195,7 @@ export function PageHeader({
       key: "food",
       label: "Food Management",
       to: "/dashboard",
-      visible: canSeeFood,
+      visible: canSeeFood && !hideDashboardNav,
       icon: IconHome,
     },
     {

@@ -142,6 +142,22 @@ CREATE TABLE IF NOT EXISTS frame_logs (
   CONSTRAINT chk_hedonic CHECK (hedonic_score BETWEEN 0 AND 1)
 );
 
+-- Manually deleted frame images remain recoverable for 30 days.
+CREATE TABLE IF NOT EXISTS deleted_frame_images (
+  recycled_image_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  session_id INT NOT NULL,
+  frame_log_id INT NOT NULL,
+  food_id INT NOT NULL,
+  food_name VARCHAR(255) NOT NULL,
+  original_frame_image_url TEXT NOT NULL,
+  recycle_file_name VARCHAR(255) NOT NULL,
+  original_image_expires_at TIMESTAMP NULL,
+  deleted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_deleted_frame_expiry (deleted_at),
+  INDEX idx_deleted_frame_session (session_id),
+  INDEX idx_deleted_frame_food (food_id)
+);
+
 -- SYSTEM LOGS
 CREATE TABLE IF NOT EXISTS system_logs (
   system_log_id INT AUTO_INCREMENT PRIMARY KEY,

@@ -13,6 +13,7 @@ import Participants from "./pages/Participants";
 import ParticipantDetail from "./pages/ParticipantDetail";
 import AdminUsers from "./pages/AdminUsers";
 import AdminPreferences from "./pages/AdminPreferences";
+import ManualFrameDeletion from "./pages/ManualFrameDeletion";
 import Signup from "./pages/Signup";
 import VideoMonitoring from "./pages/VideoMonitoring";
 import TesterJoin from "./pages/TesterJoin";
@@ -36,6 +37,7 @@ export default function App() {
             <Route path="/video-monitoring" element={<VideoMonitoring />} />
             <Route path="/admin/users" element={<AdminUsers />} />
             <Route path="/admin/preferences" element={<AdminPreferences />} />
+            <Route path="/admin/preferences/image-retention" element={<ManualFrameDeletion />} />
           </Route>
 
           {/* Operator workflows */}

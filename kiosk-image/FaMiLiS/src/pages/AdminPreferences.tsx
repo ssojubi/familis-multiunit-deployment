@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { PageHeader, PageTitle } from "../components/PageHeader";
 import { apiFetch } from "../lib/api";
 
@@ -11,7 +12,8 @@ type Preferences = {
   retainFramesManually: boolean;
   backup: { frequency: "daily" | "weekly" | "monthly"; destination: "local" | "cloud"; time: string; cloudUrl?: string };
 };
-
+type FoodOption = { id: number; name: string };
+type DeletionPreview = { foodName: string; sessionCount: number; imageCount: number };
 const CONSENT_LABELS: Record<string, string> = {
   facialRecording: "Data collected",
   dataUsage: "How data is used",
@@ -34,6 +36,14 @@ export default function AdminPreferences() {
   const [newRole, setNewRole] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [foods, setFoods] = useState<FoodOption[]>([]);
+  const [foodId, setFoodId] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [preview, setPreview] = useState<DeletionPreview | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteMessage, setDeleteMessage] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -44,6 +54,15 @@ export default function AdminPreferences() {
         else setMessage(payload?.error || "Could not load settings.");
       })
       .catch(() => { if (!controller.signal.aborted) setMessage("Could not load settings."); });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiFetch("/api/preferences/manual-delete/foods", { signal: controller.signal })
+      .then(response => response.json())
+      .then(payload => { if (payload?.ok) setFoods(payload.foods || []); })
+      .catch(() => {});
     return () => controller.abort();
   }, []);
 
@@ -99,6 +118,42 @@ export default function AdminPreferences() {
     const roleTabAccess = { ...value.roleTabAccess };
     delete roleTabAccess[role];
     setValue({ ...value, additionalRoles: value.additionalRoles.filter(item => item !== role), roleTabAccess });
+  };
+
+  const dateRange = { foodId: Number(foodId), startDate, endDate };
+  const previewImages = async () => {
+    setDeleteBusy(true);
+    setDeleteMessage("");
+    setPreview(null);
+    setConfirmDelete(false);
+    try {
+      const response = await apiFetch("/api/preferences/manual-delete/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(dateRange) });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.ok) throw new Error(result?.error || "Could not preview matching images.");
+      setPreview({ foodName: result.foodName, sessionCount: result.sessionCount, imageCount: result.imageCount });
+    } catch (error) {
+      setDeleteMessage(error instanceof Error ? error.message : "Could not preview matching images.");
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const deleteImages = async () => {
+    if (!preview) return;
+    setDeleteBusy(true);
+    setDeleteMessage("");
+    try {
+      const response = await apiFetch("/api/preferences/manual-delete/confirm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...dateRange, expectedImageCount: preview.imageCount }) });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.ok) throw new Error(result?.error || "Could not delete the selected images.");
+      setDeleteMessage(`${result.recycledImageCount} frame image${result.recycledImageCount === 1 ? "" : "s"} moved to the recycle bin for 30 days. Session records and taste-test results were kept.${result.unavailableImageCount ? ` ${result.unavailableImageCount} image file${result.unavailableImageCount === 1 ? " was" : "s were"} already missing.` : ""}`);
+      setPreview(null);
+      setConfirmDelete(false);
+    } catch (error) {
+      setDeleteMessage(error instanceof Error ? error.message : "Could not delete the selected images.");
+    } finally {
+      setDeleteBusy(false);
+    }
   };
 
   return (
@@ -180,10 +235,23 @@ export default function AdminPreferences() {
                 </section>
 
                 <section id="retention" className={cardClass}>
-                  <SectionHeading number="3" title="Image retention" description="Choose a retention period or keep images until an operator manually deletes them. Images are never deleted automatically." />
+                  <SectionHeading number="3" title="Image retention" description="Choose a retention period or keep images until an operator manually deletes them. Expiry dates do not delete images automatically." />
                   <div className="mt-5 space-y-3">
                     <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-4 hover:bg-gray-50"><input type="radio" name="image-retention" checked={!value.retainFramesManually} onChange={() => setValue({ ...value, retainFramesManually: false })} className="mt-1 h-4 w-4 accent-[#e8174a]" /><span className="flex-1"><span className="block text-sm font-semibold text-gray-900">Set a retention period</span><span className="mt-1 block text-sm text-gray-600">Record an expiry date for each frame. Expiry is a reminder; images still require manual deletion.</span>{!value.retainFramesManually && <span className="mt-3 flex items-center gap-2"><label htmlFor="retention-years" className="text-sm font-medium text-gray-800">Keep images for</label><input id="retention-years" type="number" min={1} max={20} value={value.frameRetentionYears} onChange={event => setValue({ ...value, frameRetentionYears: Number(event.target.value) })} className="w-20 rounded-lg border border-gray-300 px-3 py-2 text-sm" /><span className="text-sm text-gray-700">years</span></span>}</span></label>
                     <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-4 hover:bg-gray-50"><input type="radio" name="image-retention" checked={value.retainFramesManually} onChange={() => setValue({ ...value, retainFramesManually: true })} className="mt-1 h-4 w-4 accent-[#e8174a]" /><span><span className="block text-sm font-semibold text-gray-900">Keep until manually deleted</span><span className="mt-1 block text-sm text-gray-600">Do not set an expiry date. An operator must delete frame images manually.</span></span></label>
+                    {value.retainFramesManually && <div className="rounded-xl border border-gray-200 bg-gray-50 p-4 sm:p-5">
+                      <h3 className="font-semibold text-gray-900">Delete images by food and test date</h3>
+                      <p className="mt-1 text-sm text-gray-600">The date range selects sessions by their start date. This removes frame images only; session records and taste-test results stay available. Deleted images can be restored for 30 days.</p>
+                      <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.3fr_1fr_1fr_auto] lg:items-end">
+                        <label className="block text-sm font-semibold text-gray-800">Delete<select className={`${inputClass} mt-1`} value={foodId} onChange={event => { setFoodId(event.target.value); setPreview(null); setConfirmDelete(false); }}><option value="">Choose food</option>{foods.map(food => <option key={food.id} value={food.id}>{food.name}</option>)}</select></label>
+                        <label className="block text-sm font-semibold text-gray-800">From<input type="date" className={inputClass} value={startDate} onChange={event => { setStartDate(event.target.value); setPreview(null); setConfirmDelete(false); }} /></label>
+                        <label className="block text-sm font-semibold text-gray-800">To<input type="date" className={inputClass} value={endDate} onChange={event => { setEndDate(event.target.value); setPreview(null); setConfirmDelete(false); }} /></label>
+                        <button type="button" disabled={!foodId || !startDate || !endDate || deleteBusy} onClick={() => void previewImages()} className="rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-semibold text-gray-800 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50">{deleteBusy ? "Working…" : "Preview"}</button>
+                      </div>
+                      {preview && <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-950"><p><strong>{preview.imageCount}</strong> frame image{preview.imageCount === 1 ? "" : "s"} in <strong>{preview.sessionCount}</strong> session{preview.sessionCount === 1 ? "" : "s"} for <strong>{preview.foodName}</strong> match this range.</p>{preview.imageCount > 0 && !confirmDelete && <button type="button" onClick={() => setConfirmDelete(true)} className="mt-3 rounded-lg bg-red-700 px-4 py-2.5 font-semibold text-white hover:bg-red-800">Delete {preview.imageCount} image{preview.imageCount === 1 ? "" : "s"}</button>}{confirmDelete && <div className="mt-3 rounded-lg border border-red-200 bg-white p-3"><p className="font-semibold text-red-800">Move these {preview.imageCount} images to the recycle bin?</p><div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={deleteBusy} onClick={() => void deleteImages()} className="rounded-lg bg-red-700 px-4 py-2 font-semibold text-white hover:bg-red-800 disabled:opacity-50">{deleteBusy ? "Moving…" : "Confirm delete"}</button><button type="button" disabled={deleteBusy} onClick={() => setConfirmDelete(false)} className="rounded-lg border border-gray-300 px-4 py-2 font-semibold text-gray-700 hover:bg-gray-50">Cancel</button></div></div>}</div>}
+                      {deleteMessage && <p role="status" className="mt-3 text-sm text-gray-700">{deleteMessage}</p>}
+                      <Link to="/admin/preferences/image-retention" className="mt-4 inline-flex rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-800 hover:bg-gray-100">Open recycle bin</Link>
+                    </div>}
                   </div>
                 </section>
 

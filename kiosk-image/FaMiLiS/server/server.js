@@ -20,10 +20,12 @@ const __dirname = path.dirname(__filename);
 const uploadsRoot = path.resolve(__dirname, "uploads");
 const foodUploadsDir = path.join(uploadsRoot, "foods");
 const frameLogsRoot = path.join(uploadsRoot, "frame_logs");
+const frameImageRecycleRoot = path.join(uploadsRoot, "frame_image_recycle_bin");
 const kiosksUploadsDir = path.join(uploadsRoot, "kiosks");
 const participantsUploadsDir = path.join(uploadsRoot, "participants");
 await mkdir(foodUploadsDir, { recursive: true });
 await mkdir(frameLogsRoot, { recursive: true });
+await mkdir(frameImageRecycleRoot, { recursive: true });
 await mkdir(kiosksUploadsDir, { recursive: true });
 await mkdir(participantsUploadsDir, { recursive: true });
 
@@ -33,6 +35,11 @@ function localUploadPath(uploadUrl) {
   }
   const candidate = path.resolve(uploadsRoot, uploadUrl.slice("/uploads/".length));
   return candidate.startsWith(`${uploadsRoot}${path.sep}`) ? candidate : null;
+}
+
+function recycledFramePath(fileName) {
+  if (typeof fileName !== "string" || !/^[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$/i.test(fileName)) return null;
+  return path.join(frameImageRecycleRoot, fileName);
 }
 
 async function removeUploadedFiles(uploadUrls) {
@@ -880,6 +887,29 @@ async function start() {
   }
   const pool = await poolPromise;
 
+  async function purgeExpiredFrameImages() {
+    try {
+      const [expired] = await pool.query("SELECT recycled_image_id, recycle_file_name FROM deleted_frame_images WHERE deleted_at <= DATE_SUB(NOW(), INTERVAL 30 DAY)");
+      for (const item of expired) {
+        const filePath = recycledFramePath(String(item.recycle_file_name));
+        if (!filePath) continue;
+        try {
+          await fs.promises.unlink(filePath);
+        } catch (error) {
+          if (error?.code !== "ENOENT") {
+            console.warn("Could not permanently remove expired frame image:", error?.message || error);
+            continue;
+          }
+        }
+        await pool.query("DELETE FROM deleted_frame_images WHERE recycled_image_id = ?", [item.recycled_image_id]);
+      }
+    } catch (error) {
+      console.error("Recycle bin cleanup failed:", error?.message || error);
+    }
+  }
+  void purgeExpiredFrameImages();
+  setInterval(() => void purgeExpiredFrameImages(), 60 * 60 * 1000).unref();
+
   function toIsoOrNull(v) {
     if (!v) return null;
     const d = v instanceof Date ? v : new Date(v);
@@ -1324,6 +1354,212 @@ async function start() {
       const consentVersion = makeConsentVersion(saved);
       return res.json({ok:true,preferences:saved,consentVersion});
     } catch (err) { console.error("Save preferences failed:", err); return res.status(500).json({ok:false,error:"Could not save preferences."}); }
+  });
+
+  const parseManualDeleteRange = body => {
+    const foodId = Number.parseInt(body?.foodId, 10);
+    const startDate = String(body?.startDate || "");
+    const endDate = String(body?.endDate || "");
+    const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+    if (!Number.isInteger(foodId) || foodId < 1 || !validDate(startDate) || !validDate(endDate) || startDate > endDate) return null;
+    return { foodId, startDate, endDate };
+  };
+
+  app.get("/api/preferences/manual-delete/foods", requireAuth, requireTabAccess("preferences"), async (_req, res) => {
+    try {
+      const [foods] = await pool.query("SELECT food_id, name FROM food_products ORDER BY name ASC");
+      return res.json({ ok: true, foods: foods.map(food => ({ id: Number(food.food_id), name: String(food.name) })) });
+    } catch (err) {
+      console.error("Load manual frame deletion foods failed:", err);
+      return res.status(500).json({ ok: false, error: "Could not load food products." });
+    }
+  });
+
+  app.post("/api/preferences/manual-delete/preview", requireAuth, requireTabAccess("preferences"), async (req, res) => {
+    const range = parseManualDeleteRange(req.body);
+    if (!range) return res.status(400).json({ ok: false, error: "Choose a food and a valid start and end date." });
+    try {
+      const [[counts]] = await pool.query(
+        `SELECT COUNT(DISTINCT s.session_id) AS session_count,
+                COUNT(DISTINCT fl.frame_log_id) AS image_count
+         FROM sessions s
+         LEFT JOIN frame_logs fl ON fl.session_id = s.session_id AND fl.frame_image_url IS NOT NULL
+         WHERE s.food_id = ? AND DATE(s.start_time) BETWEEN ? AND ?`,
+        [range.foodId, range.startDate, range.endDate],
+      );
+      const [[food]] = await pool.query("SELECT name FROM food_products WHERE food_id = ?", [range.foodId]);
+      if (!food) return res.status(404).json({ ok: false, error: "Food product not found." });
+      return res.json({ ok: true, foodName: String(food.name), sessionCount: Number(counts.session_count || 0), imageCount: Number(counts.image_count || 0) });
+    } catch (err) {
+      console.error("Preview manual frame deletion failed:", err);
+      return res.status(500).json({ ok: false, error: "Could not preview matching frame images." });
+    }
+  });
+
+  app.post("/api/preferences/manual-delete/confirm", requireAuth, requireTabAccess("preferences"), async (req, res) => {
+    const range = parseManualDeleteRange(req.body);
+    const expectedImageCount = Number.parseInt(req.body?.expectedImageCount, 10);
+    if (!range || !Number.isInteger(expectedImageCount) || expectedImageCount < 0) return res.status(400).json({ ok: false, error: "Choose a food, valid dates, and preview the matching images before deleting." });
+    let connection;
+    let movedFiles = [];
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+      const [frames] = await connection.query(
+        `SELECT fl.frame_log_id, fl.frame_image_url, fl.image_expires_at,
+                s.session_id, s.food_id, fp.name AS food_name
+         FROM frame_logs fl
+         INNER JOIN sessions s ON s.session_id = fl.session_id
+         INNER JOIN food_products fp ON fp.food_id = s.food_id
+         WHERE s.food_id = ? AND DATE(s.start_time) BETWEEN ? AND ?
+           AND fl.frame_image_url IS NOT NULL
+         FOR UPDATE`,
+        [range.foodId, range.startDate, range.endDate],
+      );
+      const ids = frames.map(frame => Number(frame.frame_log_id));
+      if (ids.length !== expectedImageCount) {
+        await connection.rollback();
+        return res.status(409).json({ ok: false, error: "The matching image count changed since preview. Preview again before deleting." });
+      }
+      let unavailableCount = 0;
+      for (const frame of frames) {
+        const originalUrl = String(frame.frame_image_url);
+        const sourcePath = localUploadPath(originalUrl);
+        if (!sourcePath) throw new Error("A selected frame image has an invalid storage path.");
+        const extension = path.extname(sourcePath).toLowerCase();
+        const recycleName = `${Number(frame.frame_log_id)}-${crypto.randomUUID()}${extension}`;
+        const recyclePath = recycledFramePath(recycleName);
+        if (!recyclePath) throw new Error("Could not create a safe recycle-bin path.");
+        try {
+          await fs.promises.rename(sourcePath, recyclePath);
+          movedFiles.push({ sourcePath, recyclePath });
+          await connection.query(
+            `INSERT INTO deleted_frame_images
+              (session_id, frame_log_id, food_id, food_name, original_frame_image_url, recycle_file_name, original_image_expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [Number(frame.session_id), Number(frame.frame_log_id), Number(frame.food_id), String(frame.food_name), originalUrl, recycleName, frame.image_expires_at],
+          );
+        } catch (error) {
+          if (error?.code === "ENOENT") unavailableCount += 1;
+          else throw error;
+        }
+      }
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        await connection.query(
+          "UPDATE frame_logs SET frame_image_url = NULL, image_expires_at = NULL WHERE frame_log_id IN (?)",
+          [ids.slice(offset, offset + 500)],
+        );
+      }
+      await connection.commit();
+      return res.json({ ok: true, recycledImageCount: movedFiles.length, unavailableImageCount: unavailableCount });
+    } catch (err) {
+      if (connection) await connection.rollback();
+      for (const moved of movedFiles.reverse()) {
+        try { await fs.promises.rename(moved.recyclePath, moved.sourcePath); } catch (restoreError) { console.error("Could not roll back recycled frame file:", restoreError?.message || restoreError); }
+      }
+      console.error("Manual frame image deletion failed:", err);
+      return res.status(500).json({ ok: false, error: "Could not delete the selected frame images." });
+    } finally {
+      connection?.release();
+    }
+  });
+
+  app.get("/api/preferences/manual-delete/recycle-bin", requireAuth, requireTabAccess("preferences"), async (_req, res) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT d.recycled_image_id, d.session_id, d.frame_log_id, d.food_id, d.food_name,
+                d.deleted_at,
+                DATE_ADD(d.deleted_at, INTERVAL 30 DAY) AS purge_at,
+                TIMESTAMPDIFF(DAY, NOW(), DATE_ADD(d.deleted_at, INTERVAL 30 DAY)) AS days_left,
+                (fl.frame_log_id IS NOT NULL) AS can_restore
+         FROM deleted_frame_images d
+         LEFT JOIN frame_logs fl ON fl.frame_log_id = d.frame_log_id
+         WHERE d.deleted_at > DATE_SUB(NOW(), INTERVAL 30 DAY)
+         ORDER BY d.deleted_at DESC, d.recycled_image_id DESC`,
+      );
+      return res.json({ ok: true, images: rows.map(row => ({
+        id: Number(row.recycled_image_id),
+        sessionId: Number(row.session_id),
+        frameLogId: Number(row.frame_log_id),
+        foodId: Number(row.food_id),
+        foodName: String(row.food_name),
+        deletedAt: toIsoOrNull(row.deleted_at),
+        purgeAt: toIsoOrNull(row.purge_at),
+        daysLeft: Math.max(0, Number(row.days_left || 0)),
+        canRestore: Boolean(row.can_restore),
+      })) });
+    } catch (err) {
+      console.error("Load frame recycle bin failed:", err);
+      return res.status(500).json({ ok: false, error: "Could not load the recycle bin." });
+    }
+  });
+
+  app.post("/api/preferences/manual-delete/recycle-bin/:imageId/restore", requireAuth, requireTabAccess("preferences"), async (req, res) => {
+    const imageId = Number.parseInt(req.params.imageId, 10);
+    if (!Number.isInteger(imageId) || imageId < 1) return res.status(400).json({ ok: false, error: "Invalid recycle-bin image." });
+    let connection;
+    let movedFile = null;
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+      const [[item]] = await connection.query(
+        `SELECT d.*, fl.frame_log_id AS live_frame_log_id
+         FROM deleted_frame_images d
+         LEFT JOIN frame_logs fl ON fl.frame_log_id = d.frame_log_id
+         WHERE d.recycled_image_id = ? FOR UPDATE`,
+        [imageId],
+      );
+      if (!item) { await connection.rollback(); return res.status(404).json({ ok: false, error: "Recycle-bin image not found." }); }
+      if (!item.live_frame_log_id) { await connection.rollback(); return res.status(409).json({ ok: false, error: "The original session no longer exists, so this image cannot be restored." }); }
+      const [[expiry]] = await connection.query("SELECT deleted_at <= DATE_SUB(NOW(), INTERVAL 30 DAY) AS expired FROM deleted_frame_images WHERE recycled_image_id = ?", [imageId]);
+      if (Boolean(expiry?.expired)) { await connection.rollback(); return res.status(410).json({ ok: false, error: "This image's 30-day recycle period has ended." }); }
+      const sourcePath = recycledFramePath(String(item.recycle_file_name));
+      const destinationPath = localUploadPath(String(item.original_frame_image_url));
+      if (!sourcePath || !destinationPath) throw new Error("Invalid image storage path.");
+      await mkdir(path.dirname(destinationPath), { recursive: true });
+      await fs.promises.rename(sourcePath, destinationPath);
+      movedFile = { sourcePath, destinationPath };
+      await connection.query(
+        "UPDATE frame_logs SET frame_image_url = ?, image_expires_at = ? WHERE frame_log_id = ?",
+        [String(item.original_frame_image_url), item.original_image_expires_at, Number(item.frame_log_id)],
+      );
+      await connection.query("DELETE FROM deleted_frame_images WHERE recycled_image_id = ?", [imageId]);
+      await connection.commit();
+      return res.json({ ok: true });
+    } catch (err) {
+      if (connection) await connection.rollback();
+      if (movedFile) {
+        try { await fs.promises.rename(movedFile.destinationPath, movedFile.sourcePath); } catch (restoreError) { console.error("Could not return failed restore to recycle bin:", restoreError?.message || restoreError); }
+      }
+      console.error("Restore frame image failed:", err);
+      return res.status(500).json({ ok: false, error: "Could not restore this image." });
+    } finally {
+      connection?.release();
+    }
+  });
+
+  app.delete("/api/preferences/manual-delete/recycle-bin/:imageId", requireAuth, requireTabAccess("preferences"), async (req, res) => {
+    const imageId = Number.parseInt(req.params.imageId, 10);
+    if (!Number.isInteger(imageId) || imageId < 1) return res.status(400).json({ ok: false, error: "Invalid recycle-bin image." });
+    let connection;
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+      const [[item]] = await connection.query("SELECT recycle_file_name FROM deleted_frame_images WHERE recycled_image_id = ? FOR UPDATE", [imageId]);
+      if (!item) { await connection.rollback(); return res.status(404).json({ ok: false, error: "Recycle-bin image not found." }); }
+      const filePath = recycledFramePath(String(item.recycle_file_name));
+      if (!filePath) throw new Error("Invalid recycle-bin storage path.");
+      try { await fs.promises.unlink(filePath); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+      await connection.query("DELETE FROM deleted_frame_images WHERE recycled_image_id = ?", [imageId]);
+      await connection.commit();
+      return res.json({ ok: true });
+    } catch (err) {
+      if (connection) await connection.rollback();
+      console.error("Permanently delete recycled frame image failed:", err);
+      return res.status(500).json({ ok: false, error: "Could not permanently delete this image." });
+    } finally {
+      connection?.release();
+    }
   });
 
   // Account Management: create an account. The email is the identifier; the internal username is
