@@ -95,7 +95,7 @@ export function UserFormModal({
               className={inputClass}
               autoFocus
             />
-            <p className="text-[11px] text-gray-400 mt-1">Used to sign in. No confirmation email is sent.</p>
+            <p className="text-[11px] text-gray-400 mt-1">Used to sign in.</p>
           </div>
 
           {mode === "create" ? (

@@ -225,7 +225,7 @@ export function PageHeader({
     },
     {
       key: "preferences",
-      label: "Preferences",
+      label: "Settings",
       to: "/admin/preferences",
       visible: hasTabAccess("preferences"),
       icon: IconPreferences,

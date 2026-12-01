@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS frame_logs (
   confidence_score FLOAT,
   hedonic_score FLOAT,
   frame_image_url TEXT NULL,
+  image_expires_at TIMESTAMP NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
   INDEX idx_frame_session (session_id),

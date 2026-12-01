@@ -4,53 +4,226 @@ import { apiFetch } from "../lib/api";
 
 type Preferences = {
   consent: Record<string, { label: string; helper: string }>;
+  consentPage: { body: string };
   additionalRoles: string[];
   roleTabAccess: Record<string, string[]>;
-  frameRetentionDays: number;
+  frameRetentionYears: number;
+  retainFramesManually: boolean;
   backup: { frequency: "daily" | "weekly" | "monthly"; destination: "local" | "cloud"; time: string; cloudUrl?: string };
 };
 
 const CONSENT_LABELS: Record<string, string> = {
-  facialRecording: "Facial recording consent", dataUsage: "Research data use", participant: "Voluntary participation", dataStorage: "Data storage notice",
+  facialRecording: "Data collected",
+  dataUsage: "How data is used",
+  participant: "Choice and privacy rights",
+  dataStorage: "Storage and access",
 };
-const CONFIGURABLE_TABS = [
-  { key: "food", label: "Food Management", adminOnly: false },
-  { key: "participants", label: "View Taster Profile", adminOnly: false },
-  { key: "stats", label: "Statistics & Analytics", adminOnly: false },
-  { key: "monitor", label: "Kiosk Management", adminOnly: false },
-  { key: "preferences", label: "Preferences", adminOnly: false },
+const TABS = [
+  { key: "food", label: "Food Management", description: "Set up products and taste tests." },
+  { key: "participants", label: "Tester history", description: "View tester profiles and session history." },
+  { key: "stats", label: "Statistics and reports", description: "View results and generate reports." },
+  { key: "monitor", label: "Kiosk Management", description: "Track kiosks and live testing progress." },
+  { key: "preferences", label: "Settings", description: "Change these settings." },
 ];
+
+const inputClass = "mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3.5 py-3 text-sm text-gray-900 shadow-sm focus:border-[#e8174a] focus:outline-none focus:ring-2 focus:ring-[#e8174a]/15";
+const cardClass = "scroll-mt-6 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-7";
 
 export default function AdminPreferences() {
   const [value, setValue] = useState<Preferences | null>(null);
   const [newRole, setNewRole] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+
   useEffect(() => {
     const controller = new AbortController();
-    void apiFetch("/api/preferences", { signal: controller.signal }).then(r => r.json()).then(j => { if (j?.ok) setValue(j.preferences); else setMessage(j?.error || "Could not load preferences."); }).catch(() => { if (!controller.signal.aborted) setMessage("Could not load preferences."); });
+    void apiFetch("/api/preferences", { signal: controller.signal })
+      .then(response => response.json())
+      .then(payload => {
+        if (payload?.ok) setValue(payload.preferences);
+        else setMessage(payload?.error || "Could not load settings.");
+      })
+      .catch(() => { if (!controller.signal.aborted) setMessage("Could not load settings."); });
     return () => controller.abort();
   }, []);
-  const updateConsent = (key: string, field: "label" | "helper", text: string) => setValue(prev => prev ? ({ ...prev, consent: { ...prev.consent, [key]: { ...prev.consent[key], [field]: text } } }) : prev);
+
+  const updateConsent = (key: string, field: "label" | "helper", text: string) => {
+    setValue(current => current ? {
+      ...current,
+      consent: { ...current.consent, [key]: { ...current.consent[key], [field]: text } },
+    } : current);
+  };
+
   const save = async () => {
     if (!value) return;
-    setBusy(true); setMessage("");
+    setBusy(true);
+    setMessage("");
     try {
-      const response = await apiFetch("/api/preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ preferences: value }) });
+      const response = await apiFetch("/api/preferences", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferences: value }),
+      });
       const result = await response.json().catch(() => null);
-      if (!response.ok || !result?.ok) throw new Error(result?.error || "Could not save preferences.");
-      setValue(result.preferences); setMessage("Preferences saved.");
-    } catch (e) { setMessage(e instanceof Error ? e.message : "Could not save preferences."); }
-    finally { setBusy(false); }
+      if (!response.ok || !result?.ok) throw new Error(result?.error || "Could not save settings.");
+      setValue(result.preferences);
+      setMessage("Your settings have been saved.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not save settings.");
+    } finally {
+      setBusy(false);
+    }
   };
-  return <PageHeader><div className="p-5 sm:p-8 max-w-5xl mx-auto">
-    <PageTitle title="Preferences" subtitle="Manage consent wording, roles, frame retention, and backup schedule." />
-    {!value ? <p className="mt-6 text-sm text-gray-500">Loading preferences…</p> : <div className="mt-6 space-y-6">
-      <section className="bg-white border border-gray-200 rounded-xl p-5 space-y-4"><div className="flex items-center justify-between"><div><h2 className="font-bold text-gray-900">Consent form</h2><p className="text-sm text-gray-500">Every listed item is shown to tasters and must be accepted. Keep at least one field.</p></div><button type="button" className="rounded bg-gray-900 px-3 py-2 text-sm text-white" onClick={()=>{const key=`consent_${Date.now()}`;setValue({...value,consent:{...value.consent,[key]:{label:"New consent statement",helper:""}}});}}>Add field</button></div>{Object.entries(value.consent).map(([key, copy]) => <div key={key} className="grid gap-2 border-t pt-4"><div className="flex items-center justify-between"><span className="text-xs text-gray-400">{CONSENT_LABELS[key] || "Custom consent field"}</span><button type="button" disabled={Object.keys(value.consent).length <= 1} className="text-sm font-semibold text-red-600 disabled:opacity-40" onClick={()=>{const consent={...value.consent};delete consent[key];setValue({...value,consent});}}>Delete field</button></div><label className="text-sm font-semibold">Consent statement<input className="mt-1 w-full rounded border p-2 font-normal" value={copy.label} onChange={e=>updateConsent(key,"label",e.target.value)} /></label><label className="text-sm font-semibold">Helper text<textarea className="mt-1 w-full rounded border p-2 font-normal" rows={2} value={copy.helper} onChange={e=>updateConsent(key,"helper",e.target.value)} /></label></div>)}</section>
-      <section className="bg-white border border-gray-200 rounded-xl p-5 space-y-4"><h2 className="font-bold text-gray-900">Roles and tab access</h2><p className="text-sm text-gray-500">Choose the tabs each role can access. Admin always has access to every tab. Select the tabs each role should be able to open.</p><div className="flex gap-2"><input className="rounded border px-3 py-2" value={newRole} onChange={e=>setNewRole(e.target.value)} placeholder="e.g. observer" /><button className="rounded bg-gray-900 px-4 py-2 text-white" onClick={()=>{const role=newRole.trim().toLowerCase(); if(role && !value.additionalRoles.includes(role)){setValue({...value,additionalRoles:[...value.additionalRoles,role],roleTabAccess:{...value.roleTabAccess,[role]:[]}});setNewRole("");}}}>Add role</button></div><div className="space-y-4">{[{role:"admin",fixed:true}, {role:"staff",fixed:false}, {role:"tester",fixed:false}, ...value.additionalRoles.map(role=>({role,fixed:false}))].map(({role,fixed})=><div key={role} className="rounded-lg border p-4"><div className="mb-3 flex items-center justify-between"><div><h3 className="font-semibold capitalize">{role}{role==="staff"?" (Operator)":""}</h3></div>{role!=="admin"&&role!=="staff"&&role!=="tester"?<button className="text-sm font-semibold text-red-600" onClick={()=>{const roleTabAccess={...value.roleTabAccess};delete roleTabAccess[role];setValue({...value,additionalRoles:value.additionalRoles.filter(item=>item!==role),roleTabAccess});}}>Delete role</button>:<span className="text-xs text-gray-500">{fixed?"All tabs":"Select tabs below"}</span>}</div><div className="grid gap-2 sm:grid-cols-2">{CONFIGURABLE_TABS.map(tab=><label key={tab.key} className={`flex items-center gap-2 rounded bg-gray-50 px-3 py-2 text-sm ${role==="admin"?"text-gray-400":"text-gray-700"}`}><input type="checkbox" checked={role==="admin"||Boolean(value.roleTabAccess[role]?.includes(tab.key))} disabled={role==="admin"} onChange={e=>{const current=value.roleTabAccess[role]||[];const next=e.target.checked?[...current,tab.key]:current.filter(item=>item!==tab.key);setValue({...value,roleTabAccess:{...value.roleTabAccess,[role]:next}});}} />{tab.label}</label>)}</div></div>)}</div></section>
-      <section className="bg-white border border-gray-200 rounded-xl p-5 space-y-3"><h2 className="font-bold text-gray-900">Frame deletion schedule</h2><label className="block text-sm">Delete frame images after <input type="number" min={1} max={3650} className="mx-2 w-24 rounded border px-2 py-1" value={value.frameRetentionDays} onChange={e=>setValue({...value,frameRetentionDays:Number(e.target.value)})} /> days</label><p className="text-xs text-gray-500">The server checks daily, removes expired frame images and frame records, and updates FER results.</p></section>
-      <section className="bg-white border border-gray-200 rounded-xl p-5 space-y-3"><h2 className="font-bold text-gray-900">Backup schedule</h2><div className="flex flex-wrap gap-4 text-sm"><label>Frequency <select className="ml-2 rounded border p-2" value={value.backup.frequency} onChange={e=>setValue({...value,backup:{...value.backup,frequency:e.target.value as Preferences["backup"]["frequency"]}})}><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select></label><label>Destination <select className="ml-2 rounded border p-2" value={value.backup.destination} onChange={e=>setValue({...value,backup:{...value.backup,destination:e.target.value as Preferences["backup"]["destination"]}})}><option value="local">This device</option><option value="cloud">Cloud upload endpoint</option></select></label><label>Time <input type="time" className="ml-2 rounded border p-2" value={value.backup.time} onChange={e=>setValue({...value,backup:{...value.backup,time:e.target.value}})} /></label></div>{value.backup.destination === "cloud" ? <label className="block text-sm font-semibold">HTTPS backup endpoint<input type="url" required className="mt-1 w-full rounded border p-2 font-normal" placeholder="https://your-backup-service/upload" value={value.backup.cloudUrl || ""} onChange={e=>setValue({...value,backup:{...value.backup,cloudUrl:e.target.value}})} /></label> : <p className="text-xs text-gray-500">Backups are written to the server's local backups folder.</p>}<p className="text-xs text-gray-500">Runs on the server's local time. Archives include database tables and uploaded frame and image files. Cloud endpoints must accept an HTTP PUT request with a gzip archive body.</p></section>
-      <div className="flex items-center gap-4"><button disabled={busy} onClick={()=>void save()} className="rounded bg-[#e8174a] px-5 py-2.5 font-semibold text-white disabled:opacity-50">{busy?"Saving…":"Save preferences"}</button><span className="text-sm text-gray-600">{message}</span></div>
-    </div>}
-  </div></PageHeader>;
+
+  const addRole = () => {
+    if (!value) return;
+    const role = newRole.trim().toLowerCase();
+    if (!role || value.additionalRoles.includes(role)) return;
+    setValue({
+      ...value,
+      additionalRoles: [...value.additionalRoles, role],
+      roleTabAccess: { ...value.roleTabAccess, [role]: [] },
+    });
+    setNewRole("");
+  };
+
+  const updateRoleTabs = (role: string, tab: string, checked: boolean) => {
+    if (!value) return;
+    const current = value.roleTabAccess[role] || [];
+    const tabs = checked ? [...new Set([...current, tab])] : current.filter(item => item !== tab);
+    setValue({ ...value, roleTabAccess: { ...value.roleTabAccess, [role]: tabs } });
+  };
+
+  const deleteRole = (role: string) => {
+    if (!value) return;
+    const roleTabAccess = { ...value.roleTabAccess };
+    delete roleTabAccess[role];
+    setValue({ ...value, additionalRoles: value.additionalRoles.filter(item => item !== role), roleTabAccess });
+  };
+
+  return (
+    <PageHeader>
+      <div className="mx-auto max-w-7xl px-4 pb-28 pt-6 sm:px-8 sm:pt-9">
+        <PageTitle title="Settings" subtitle="Manage the tester consent form, staff access, image retention, and backups." />
+
+        {!value ? (
+          <div className="mt-8 rounded-2xl border border-gray-200 bg-white p-8 text-sm text-gray-600" role="status">
+            {message || "Loading settings…"}
+          </div>
+        ) : (
+          <>
+            <div className="mt-7 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <SummaryCard title="Tester consent" detail={`${Object.keys(value.consent).length} editable items`} href="#consent" />
+              <SummaryCard title="Staff access" detail="Choose what each role can open" href="#access" />
+              <SummaryCard title="Image retention" detail={value.retainFramesManually ? "Keep until manually deleted" : `${value.frameRetentionYears} years · manual deletion`} href="#retention" />
+              <SummaryCard title="Backups" detail={`${capitalize(value.backup.frequency)} schedule`} href="#backups" />
+            </div>
+
+            <div className="mt-7 grid items-start gap-6 lg:grid-cols-[220px_minmax(0,1fr)]">
+              <nav aria-label="Settings sections" className="hidden lg:sticky lg:top-6 lg:block">
+                <p className="mb-2 px-3 text-xs font-bold uppercase tracking-wider text-gray-500">On this page</p>
+                <div className="rounded-2xl border border-gray-200 bg-white p-2 shadow-sm">
+                  <SectionLink href="#consent" label="Tester consent" />
+                  <SectionLink href="#access" label="Staff access" />
+                  <SectionLink href="#retention" label="Image retention" />
+                  <SectionLink href="#backups" label="Backups" />
+                </div>
+                <p className="mt-4 rounded-xl bg-blue-50 p-3 text-xs leading-relaxed text-blue-900">Changes take effect after you select <strong>Save changes</strong>.</p>
+              </nav>
+
+              <div className="min-w-0 space-y-6">
+                <section id="consent" className={cardClass}>
+                  <SectionHeading number="1" title="Tester consent" description="These statements appear before a tester starts a taste-test session. Edit the wording testers will read and agree to." />
+                  <div className="mt-6 rounded-xl border border-pink-200 bg-pink-50/50 p-4 sm:p-5">
+                    <h3 className="font-semibold text-gray-900">Consent notice</h3>
+                    <p className="mt-1 text-sm text-gray-600">Edit the complete text shown above the consent checklist in one field.</p>
+                    <label className="mt-4 block text-sm font-semibold text-gray-800">Full consent notice<textarea className={`${inputClass} min-h-[28rem] resize-y leading-relaxed`} rows={18} value={value.consentPage.body} onChange={event => setValue({ ...value, consentPage: { body: event.target.value } })} /></label>
+                  </div>
+                  <div className="mt-6 space-y-4">
+                    {Object.entries(value.consent).map(([key, copy], index) => (
+                      <details key={key} open={index === 0} className="group rounded-xl border border-gray-200 bg-gray-50/70">
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-4 p-4 [&::-webkit-details-marker]:hidden">
+                          <span className="flex min-w-0 items-center gap-3">
+                            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-pink-100 text-sm font-bold text-[#b80f3b]">{index + 1}</span>
+                            <span className="min-w-0"><span className="block text-sm font-semibold text-gray-900">{CONSENT_LABELS[key] || "Custom consent item"}</span><span className="block truncate text-xs text-gray-500">{copy.label || "Add checkbox wording"}</span></span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-3"><span className="text-xs font-medium text-gray-500 group-open:hidden">Edit</span><span className="hidden text-xs font-medium text-gray-500 group-open:inline">Close</span>{Object.keys(value.consent).length > 1 && <button type="button" onClick={event => { event.preventDefault(); event.stopPropagation(); const consent = { ...value.consent }; delete consent[key]; setValue({ ...value, consent }); }} className="rounded-md px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-50">Remove</button>}<span aria-hidden="true" className="text-gray-500 transition-transform group-open:rotate-180">⌄</span></span>
+                        </summary>
+                        <div className="grid gap-4 border-t border-gray-200 p-4 md:grid-cols-2">
+                          <label className="block text-sm font-semibold text-gray-800">Checkbox wording<span className="mt-1 block text-xs font-normal text-gray-500">Keep this short and specific.</span><input className={inputClass} value={copy.label} placeholder="What the tester is agreeing to" onChange={event => updateConsent(key, "label", event.target.value)} /></label>
+                          <label className="block text-sm font-semibold text-gray-800">Details shown to tester<span className="mt-1 block text-xs font-normal text-gray-500">Explain the data, purpose, access, retention, and privacy contact.</span><textarea className={`${inputClass} min-h-32 resize-y leading-relaxed`} rows={5} value={copy.helper} placeholder="Enter the details the tester should know." onChange={event => updateConsent(key, "helper", event.target.value)} /></label>
+                        </div>
+                      </details>
+                    ))}
+                  </div>
+                  <button type="button" onClick={() => { const key = `consent_${Date.now()}`; setValue({ ...value, consent: { ...value.consent, [key]: { label: "", helper: "" } } }); }} className="mt-4 rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-800 hover:bg-gray-50">+ Add consent item</button>
+                </section>
+
+                <section id="access" className={cardClass}>
+                  <SectionHeading number="2" title="Staff access" description="Choose which parts of FaMiLiS each role can use. Operators can facilitate tests, track progress, view history and results, and generate reports when these areas are enabled." />
+                  <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+                    <label className="sr-only" htmlFor="new-role">New role name</label>
+                    <input id="new-role" className={`${inputClass} mt-0 sm:max-w-xs`} value={newRole} onChange={event => setNewRole(event.target.value)} placeholder="Add a role, e.g. observer" onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); addRole(); } }} />
+                    <button type="button" onClick={addRole} className="rounded-lg bg-gray-900 px-4 py-3 text-sm font-semibold text-white hover:bg-gray-700">Add role</button>
+                  </div>
+                  <div className="mt-5 space-y-4">
+                    {[{ role: "admin", fixed: true }, { role: "staff", fixed: true }, { role: "tester", fixed: true }, ...value.additionalRoles.map(role => ({ role, fixed: false }))].map(({ role, fixed }) => (
+                      <div key={role} className="rounded-xl border border-gray-200 p-4 sm:p-5">
+                        <div className="mb-4 flex items-start justify-between gap-3">
+                          <div><h3 className="font-semibold capitalize text-gray-900">{role === "staff" ? "Operator" : role === "admin" ? "Administrator" : role === "tester" ? "Tester" : role}</h3><p className="mt-1 text-xs text-gray-500">{role === "admin" ? "Can access all areas." : "Select the areas this role can access."}</p></div>
+                          {!fixed && <button type="button" onClick={() => deleteRole(role)} className="rounded-md px-2 py-1 text-sm font-medium text-red-700 hover:bg-red-50">Remove role</button>}
+                        </div>
+                        {role === "admin" ? <p className="rounded-lg bg-gray-50 px-3 py-2 text-sm text-gray-600">Full access to all areas</p> : <div className="grid gap-2 sm:grid-cols-2">{TABS.map(tab => <label key={tab.key} className="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-3 hover:border-gray-300 hover:bg-gray-50"><input type="checkbox" className="mt-0.5 h-4 w-4 accent-[#e8174a]" checked={Boolean(value.roleTabAccess[role]?.includes(tab.key))} onChange={event => updateRoleTabs(role, tab.key, event.target.checked)} /><span><span className="block text-sm font-semibold text-gray-800">{tab.label}</span><span className="mt-0.5 block text-xs leading-relaxed text-gray-500">{tab.description}</span></span></label>)}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <section id="retention" className={cardClass}>
+                  <SectionHeading number="3" title="Image retention" description="Choose a retention period or keep images until an operator manually deletes them. Images are never deleted automatically." />
+                  <div className="mt-5 space-y-3">
+                    <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-4 hover:bg-gray-50"><input type="radio" name="image-retention" checked={!value.retainFramesManually} onChange={() => setValue({ ...value, retainFramesManually: false })} className="mt-1 h-4 w-4 accent-[#e8174a]" /><span className="flex-1"><span className="block text-sm font-semibold text-gray-900">Set a retention period</span><span className="mt-1 block text-sm text-gray-600">Record an expiry date for each frame. Expiry is a reminder; images still require manual deletion.</span>{!value.retainFramesManually && <span className="mt-3 flex items-center gap-2"><label htmlFor="retention-years" className="text-sm font-medium text-gray-800">Keep images for</label><input id="retention-years" type="number" min={1} max={20} value={value.frameRetentionYears} onChange={event => setValue({ ...value, frameRetentionYears: Number(event.target.value) })} className="w-20 rounded-lg border border-gray-300 px-3 py-2 text-sm" /><span className="text-sm text-gray-700">years</span></span>}</span></label>
+                    <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-4 hover:bg-gray-50"><input type="radio" name="image-retention" checked={value.retainFramesManually} onChange={() => setValue({ ...value, retainFramesManually: true })} className="mt-1 h-4 w-4 accent-[#e8174a]" /><span><span className="block text-sm font-semibold text-gray-900">Keep until manually deleted</span><span className="mt-1 block text-sm text-gray-600">Do not set an expiry date. An operator must delete frame images manually.</span></span></label>
+                  </div>
+                </section>
+
+                <section id="backups" className={cardClass}>
+                  <SectionHeading number="4" title="Backups" description="Choose when backups run and where the archive is sent." />
+                  <div className="mt-5 grid gap-4 sm:grid-cols-3">
+                    <label className="block text-sm font-semibold text-gray-800">How often<select className={inputClass} value={value.backup.frequency} onChange={event => setValue({ ...value, backup: { ...value.backup, frequency: event.target.value as Preferences["backup"]["frequency"] } })}><option value="daily">Every day</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select></label>
+                    <label className="block text-sm font-semibold text-gray-800">Where to save<select className={inputClass} value={value.backup.destination} onChange={event => setValue({ ...value, backup: { ...value.backup, destination: event.target.value as Preferences["backup"]["destination"] } })}><option value="local">This server</option><option value="cloud">Cloud upload endpoint</option></select></label>
+                    <label className="block text-sm font-semibold text-gray-800">Run at (server time)<input type="time" className={inputClass} value={value.backup.time} onChange={event => setValue({ ...value, backup: { ...value.backup, time: event.target.value } })} /></label>
+                  </div>
+                  {value.backup.destination === "cloud" ? <label className="mt-4 block text-sm font-semibold text-gray-800">Secure upload address<input type="url" required className={inputClass} placeholder="https://your-backup-service/upload" value={value.backup.cloudUrl || ""} onChange={event => setValue({ ...value, backup: { ...value.backup, cloudUrl: event.target.value } })} /><span className="mt-1 block text-xs font-normal text-gray-500">The endpoint must accept an HTTPS PUT request containing a compressed archive.</span></label> : <p className="mt-4 rounded-lg bg-blue-50 p-3 text-sm text-blue-900">Backups are saved to the server’s local backup folder. The archive includes database records and uploaded images.</p>}
+                </section>
+              </div>
+            </div>
+
+            <div className="fixed inset-x-0 bottom-0 z-20 border-t border-gray-200 bg-white/95 px-4 py-3 backdrop-blur sm:px-8">
+              <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
+                <p aria-live="polite" className={`min-w-0 truncate text-sm ${message.includes("saved") ? "text-green-700" : "text-gray-600"}`}>{message || "Remember to save your changes."}</p>
+                <button type="button" disabled={busy} onClick={() => void save()} className="shrink-0 rounded-lg bg-[#e8174a] px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#c9143f] disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Saving…" : "Save changes"}</button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </PageHeader>
+  );
+}
+
+function SummaryCard({ title, detail, href }: { title: string; detail: string; href: string }) {
+  return <a href={href} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:border-gray-300 hover:shadow"><span className="block text-sm font-bold text-gray-900">{title}</span><span className="mt-1 block text-xs text-gray-600">{detail}</span></a>;
+}
+
+function SectionLink({ href, label }: { href: string; label: string }) {
+  return <a href={href} className="block rounded-lg px-3 py-2.5 text-sm font-medium text-gray-700 hover:bg-pink-50 hover:text-[#b80f3b]">{label}</a>;
+}
+
+function SectionHeading({ number, title, description }: { number: string; title: string; description: string }) {
+  return <div className="flex items-start gap-3"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-pink-100 text-sm font-bold text-[#b80f3b]">{number}</span><div><h2 className="text-lg font-bold text-gray-950">{title}</h2><p className="mt-1 max-w-3xl text-sm leading-relaxed text-gray-600">{description}</p></div></div>;
+}
+
+function capitalize(value: string) {
+  return value.charAt(0).toUpperCase() + value.slice(1);
 }

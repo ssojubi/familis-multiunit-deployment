@@ -15,10 +15,13 @@ export default function TesterConsent() {
     captureTesterContext(location.search),
   );
   const [consentFields, setConsentFields] = useState<Record<string, { label: string; helper: string }>>({
-    recording: { label: "I consent to being recorded during this session", helper: "Your session frames are analyzed by the lab system." },
-    dataUsage: { label: "I agree to the use of my data for research purposes", helper: "Session results may be used in research reports." },
-    participant: { label: "I confirm I am a willing participant in this study", helper: "Participation is voluntary. You may stop at any time." },
+    facialRecording: { label: "I understand what this taste test collects", helper: "FaMiLiS collects camera frames during tasting, facial-expression analysis results, your survey answers, and the tester/session details entered for this test. The system does not save a continuous video recording." },
+    dataUsage: { label: "I agree to the stated use of my taste-test data", helper: "The company will use taste-test data to evaluate food products and improve its facial-expression analysis model. Authorized taste-test staff may review individual results and generate reports." },
+    dataStorage: { label: "I understand how long data is kept and who may access it", helper: "Frame images are retained for up to five years from capture and are not automatically deleted when that period ends. Other session records may be retained separately." },
+    participant: { label: "I understand my choices and privacy rights", helper: "Participation is voluntary. You may stop at any time without penalty. Ask the study organizer for the company’s Data Protection Officer or privacy contact to request access or correction, raise a concern, or withdraw consent." },
   });
+  const [consentBody, setConsentBody] = useState("");
+  const [imageRetention, setImageRetention] = useState({ years: 5, manual: false });
   const [consent, setConsent] = useState<Record<string, boolean>>({});
   const [consentVersion, setConsentVersion] = useState("");
   const [consentLoaded, setConsentLoaded] = useState(false);
@@ -26,6 +29,8 @@ export default function TesterConsent() {
   const [error, setError] = useState<string | null>(null);
 
   const allChecked = Object.keys(consentFields).length > 0 && Object.keys(consentFields).every(key => consent[key] === true);
+  const retentionText = imageRetention.manual ? "until an operator manually deletes them" : `for up to ${imageRetention.years} years from capture; they are not automatically deleted at expiry`;
+  const displayedConsentBody = consentBody.replace(/\{\{IMAGE_RETENTION\}\}/g, retentionText);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -34,7 +39,15 @@ export default function TesterConsent() {
         setError(payload?.error || "Could not load the current consent form. Refresh this page to try again.");
         return;
       }
-      setConsentFields(payload.consent);
+      const retention = payload.retention || { years: 5, manual: false };
+      const retentionTerm = retention.manual ? "until an operator manually deletes them" : `for up to ${retention.years} years from capture; they are not automatically deleted at expiry`;
+      const serverConsent = payload.consent as Record<string, { label?: unknown; helper?: unknown }>;
+      setConsentFields(Object.fromEntries(Object.entries(serverConsent).map(([key, field]) => [key, {
+        label: String(field?.label || ""),
+        helper: String(field?.helper || "").replace(/\{\{IMAGE_RETENTION\}\}/g, retentionTerm),
+      }])));
+      if (payload.consentPage?.body) setConsentBody(payload.consentPage.body);
+      setImageRetention(retention);
       setConsent(Object.fromEntries(Object.keys(payload.consent).map(key => [key, false])));
       setConsentVersion(payload.consentVersion);
       setConsentLoaded(true);
@@ -108,41 +121,7 @@ export default function TesterConsent() {
                 </span>
               </div>
               <div className="space-y-4 text-gray-700 text-sm">
-                <p>
-                  Thank you for participating in this food product testing
-                  session. Please read the following information carefully
-                  before proceeding.
-                </p>
-
-                <div className="bg-gray-50 p-4 rounded-lg space-y-3">
-                  <p className="font-semibold">Purpose of the Study:</p>
-                  <p className="text-gray-600">
-                    This study aims to evaluate consumer preferences for various
-                    food products using facial emotion recognition technology.
-                  </p>
-
-                  <p className="font-semibold mt-3">What to Expect:</p>
-                  <p className="text-gray-600">
-                    During the session, your facial expressions will be recorded
-                    and analyzed while you taste the product. You will also be
-                    asked to complete a short survey about your experience.
-                  </p>
-
-                  <p className="font-semibold mt-3">
-                    Privacy & Data Protection:
-                  </p>
-                  <p className="text-gray-600">
-                    All recordings and data collected will be kept confidential
-                    and used solely for research purposes. Your identity will
-                    remain anonymous.
-                  </p>
-
-                  <p className="font-semibold mt-3">Voluntary Participation:</p>
-                  <p className="text-gray-600">
-                    Your participation is completely voluntary. You may withdraw
-                    at any time without any consequences.
-                  </p>
-                </div>
+                <div className="bg-gray-50 p-4 rounded-lg whitespace-pre-line text-gray-600">{displayedConsentBody}</div>
 
                 {/* <div className="flex items-start gap-3 mt-4">
                   <input
@@ -160,7 +139,7 @@ export default function TesterConsent() {
                 </div> */}
 
                 <div className="flex flex-col gap-2 mt-4">
-                  <h3 className="text-sm text-gray-700 font-semibold">Consent Checklist *</h3>
+                  <h3 className="text-sm text-gray-700 font-semibold">Your consent (read each item) *</h3>
                   {!consentLoaded ? <p className="text-xs text-gray-500">Loading current consent fields…</p> : null}
                   <div className="space-y-3">
                     {Object.entries(consentFields).map(([key, field]) => <ConsentRow

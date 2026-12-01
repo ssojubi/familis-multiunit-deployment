@@ -22,8 +22,8 @@ const CONSENT_ITEMS = [
   },
   {
     key: "dataUsage" as const,
-    label: "I agree to the use of session data for research purposes",
-    helper: "Anonymized scores may be included in aggregated reports. Frames are deleted after ~30 days.",
+    label: "I agree to the use of session data to improve the company's model",
+    helper: "The company may use your session data to improve its model. Frame images are retained for five years.",
   },
   {
     key: "participant" as const,
@@ -135,7 +135,6 @@ export default function Consent() {
   const [consent, setConsent] = useState<ConsentState>(DEFAULT_CONSENT);
   const [consentCopy, setConsentCopy] = useState<ConsentCopyItem[]>(CONSENT_ITEMS);
   const [consentVersion, setConsentVersion] = useState(CONSENT_VERSION);
-  const [retentionDays, setRetentionDays] = useState(30);
   const [backupDestination, setBackupDestination] = useState<"local" | "cloud">("local");
   const [ethics, setEthics] = useState<EthicsState>(DEFAULT_ETHICS);
   const [ethicsDetails, setEthicsDetails] = useState<EthicsDetailsState>(DEFAULT_ETHICS_DETAILS);
@@ -287,7 +286,6 @@ export default function Consent() {
     void apiFetch("/api/preferences", { signal: controller.signal }).then(r => r.json()).then(payload => {
       const configured = payload?.preferences?.consent;
       if (typeof payload?.consentVersion === "string") setConsentVersion(payload.consentVersion);
-      if (Number.isFinite(Number(payload?.preferences?.frameRetentionDays))) setRetentionDays(Number(payload.preferences.frameRetentionDays));
       if (payload?.preferences?.backup?.destination === "cloud") setBackupDestination("cloud");
       if (payload?.ok && configured && typeof configured === "object") {
         const items = Object.entries(configured as Record<string, { label?: string; helper?: string }>).map(([key, copy]) => ({ key, label: copy.label || "", helper: copy.helper || "" }));
@@ -435,7 +433,7 @@ export default function Consent() {
                   <ul className="text-[11px] text-gray-600 space-y-0.5 list-disc list-inside">
                     <li>Frames are processed by the lab system; backups: {backupDestination === "cloud" ? "configured cloud endpoint" : "local server only"}.</li>
                     <li>Scores are anonymized before reporting.</li>
-                    <li>Frame images are deleted after {retentionDays} days.</li>
+                    <li>Frame images are retained for five years and may be used by the company to improve its model. Frames are deleted manually and are not automatically deleted when their retention period ends.</li>
                     <li>This is a prototype system, not a clinical tool.</li>
                   </ul>
                 </div>

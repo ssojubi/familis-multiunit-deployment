@@ -68,7 +68,7 @@ export function RequireTabAccess() {
     const fallbackPath: Record<string, string> = { food: "/dashboard", participants: "/participants", stats: "/dashboard?tab=stats", monitor: "/video-monitoring", users: "/admin/users", preferences: "/admin/preferences" };
     return <Navigate to={fallbackPath[fallbackTab]} replace />;
   }
-  if (isAdminRole(role)) return <div className="min-h-screen grid place-items-center p-6 text-center text-sm text-gray-600">This role has no operator tabs assigned. Ask an administrator to update its access in Preferences.</div>;
+  if (isAdminRole(role)) return <div className="min-h-screen grid place-items-center p-6 text-center text-sm text-gray-600">This role has no operator tabs assigned. Ask an administrator to update its access in Settings.</div>;
   if (role === "tester") return <Navigate to={testerLandingPath()} replace />;
-  return <div className="min-h-screen grid place-items-center p-6 text-center text-sm text-gray-600">This role has no tabs assigned. Ask an administrator to update its access in Preferences.</div>;
+  return <div className="min-h-screen grid place-items-center p-6 text-center text-sm text-gray-600">This role has no tabs assigned. Ask an administrator to update its access in Settings.</div>;
 }

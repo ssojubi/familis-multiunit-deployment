@@ -60,17 +60,26 @@ const AUTH_TOKEN_TTL_SECONDS = 12 * 60 * 60;
 const BASE_USER_ROLES = ["admin", "staff", "tester"];
 const DEFAULT_PREFERENCES = {
   consent: {
-    facialRecording: { label: "I agree to facial recording and camera capture for analysis", helper: "Your webcam feed is captured locally during the session for emotion analysis. No video is stored, only individual frames." },
-    dataUsage: { label: "I agree to the use of session data for research purposes", helper: "Anonymized scores may be included in aggregated reports. Frames are deleted after ~30 days." },
-    participant: { label: "I confirm I am a willing participant in this study", helper: "Participation is voluntary. You may stop the session at any time." },
-    dataStorage: { label: "I understand data is stored locally on this lab system", helper: "All data stays on-premises. This is a lab demo, not a clinical or commercial deployment." },
+    facialRecording: { label: "I understand what this taste test collects", helper: "FaMiLiS collects camera frames during tasting, facial-expression analysis results, your survey answers, and the tester/session details entered for this test. The system does not save a continuous video recording." },
+    dataUsage: { label: "I agree to the stated use of my taste-test data", helper: "The company will use taste-test data to evaluate food products and improve its facial-expression analysis model. Authorized taste-test staff may review individual results; authorized staff may also generate reports containing individual or aggregated results." },
+    dataStorage: { label: "I understand how long data is kept and who may access it", helper: "Frame images are retained {{IMAGE_RETENTION}}. Other session records may be retained separately. Access is limited to authorized personnel supporting or reviewing taste tests." },
+    participant: { label: "I understand my choices and privacy rights", helper: "Participation is voluntary. You may stop at any time without penalty. You may ask the study organizer about access to or correction of your information, raise a privacy concern, or withdraw consent. Contact: ask the study organizer for the company’s Data Protection Officer or privacy contact." },
+  },
+  consentPage: {
+    body: "Thank you for considering participation in this food taste test. Please read this notice and the consent items below before deciding.\n\nPurpose and use: Company XYZ will use your taste-test feedback to evaluate food products and improve its facial-expression analysis model.\n\nInformation collected: the system processes camera frames captured during tasting, facial-expression analysis results, your survey answers, and tester and session details entered for the test. It does not save a continuous video recording. Facial-expression analysis is automated. Results support product research and are not used by this system alone to make decisions about you.\n\nAccess and sharing: authorized staff facilitating or reviewing taste tests, including relevant Sales, Marketing, and R&D personnel, may view individual results or generate reports. Reports may contain individual or aggregated results.\n\nRetention: frame images are retained for 5 years. Session records and survey responses may have different retention periods.\n\nYour choice and rights: participation is voluntary. You may decline or stop at any time without penalty. Subject to applicable law, you may ask whether your personal information is being processed, request access or correction, object to or withdraw consent, and raise a complaint with the National Privacy Commission.\n\nData controller and contact: the personal information controller is Company XYZ. For privacy questions or requests, contact the assigned administrator.",
   },
   additionalRoles: [],
   operatorStatsDefaultApplied: true,
   roleTabAccess: { staff: ["food", "participants", "monitor", "stats"], tester: [] },
-  frameRetentionDays: 30,
+  frameRetentionYears: 5,
+  retainFramesManually: false,
   backup: { frequency: "weekly", destination: "local", time: "02:00", cloudUrl: "" },
 };
+
+function makeConsentVersion(preferences) {
+  const content = { consent: preferences.consent, consentPage: preferences.consentPage, frameRetentionYears: preferences.frameRetentionYears, retainFramesManually: preferences.retainFramesManually };
+  return `1.1-${crypto.createHash("sha256").update(JSON.stringify(content)).digest("hex").slice(0, 12)}`;
+}
 
 if (!process.env.AUTH_TOKEN_SECRET) {
   console.warn("AUTH_TOKEN_SECRET is not set; login sessions will reset when the server restarts.");
@@ -871,31 +880,6 @@ async function start() {
   }
   const pool = await poolPromise;
 
-  async function runFrameRetentionCleanup() {
-    try {
-      const [[setting]] = await pool.query("SELECT setting_value FROM app_settings WHERE setting_key='preferences'");
-      const stored = setting ? (typeof setting.setting_value === "string" ? JSON.parse(setting.setting_value) : setting.setting_value) : {};
-      const days = Math.min(3650, Math.max(1, Number(stored?.frameRetentionDays) || 30));
-      const [expired] = await pool.query("SELECT frame_log_id,session_id,frame_image_url FROM frame_logs WHERE timestamp < DATE_SUB(NOW(), INTERVAL ? DAY)", [days]);
-      if (!expired.length) return;
-      const conn = await pool.getConnection();
-      try {
-        await conn.beginTransaction();
-        for (const frame of expired) {
-          const fileId = frame.frame_image_url ? path.basename(String(frame.frame_image_url), path.extname(String(frame.frame_image_url))) : "";
-          if (/^[A-Za-z0-9_-]+$/.test(fileId)) await conn.query("DELETE FROM emotion_results WHERE session_id = ? AND frame_id = ?", [String(frame.session_id), fileId]);
-          await conn.query("DELETE FROM frame_logs WHERE frame_log_id = ?", [frame.frame_log_id]);
-        }
-        await conn.commit();
-      } catch (error) { await conn.rollback(); throw error; }
-      finally { conn.release(); }
-      await removeUploadedFiles(expired.map(frame => frame.frame_image_url));
-      console.log(`Frame retention cleanup deleted ${expired.length} frame(s) older than ${days} days.`);
-    } catch (error) { console.error("Frame retention cleanup failed:", error?.message || error); }
-  }
-  void runFrameRetentionCleanup();
-  setInterval(() => void runFrameRetentionCleanup(), 24 * 60 * 60 * 1000).unref();
-
   function toIsoOrNull(v) {
     if (!v) return null;
     const d = v instanceof Date ? v : new Date(v);
@@ -1225,7 +1209,21 @@ async function start() {
   async function readPreferences() {
     const [[row]] = await pool.query("SELECT setting_value FROM app_settings WHERE setting_key = 'preferences'");
     if (!row) return DEFAULT_PREFERENCES;
-    try { const stored = typeof row.setting_value === "string" ? JSON.parse(row.setting_value) : row.setting_value; const roleTabAccess = { ...DEFAULT_PREFERENCES.roleTabAccess, ...(stored.roleTabAccess || {}) }; if (stored.operatorStatsDefaultApplied !== true) roleTabAccess.staff = [...new Set([...(roleTabAccess.staff || []), "stats"])]; for (const role of stored.additionalRoles || []) roleTabAccess[role] ||= []; return { ...DEFAULT_PREFERENCES, ...stored, roleTabAccess, backup: { ...DEFAULT_PREFERENCES.backup, ...(stored.backup || {}) } }; }
+    try {
+      const stored = typeof row.setting_value === "string" ? JSON.parse(row.setting_value) : row.setting_value;
+      const roleTabAccess = { ...DEFAULT_PREFERENCES.roleTabAccess, ...(stored.roleTabAccess || {}) };
+      if (stored.operatorStatsDefaultApplied !== true) roleTabAccess.staff = [...new Set([...(roleTabAccess.staff || []), "stats"] )];
+      for (const role of stored.additionalRoles || []) roleTabAccess[role] ||= [];
+      const legacyConsent = Object.values(stored.consent || {}).some(field => /~?30 days/i.test(`${field?.label || ""} ${field?.helper || ""}`));
+      const consent = legacyConsent ? DEFAULT_PREFERENCES.consent : { ...DEFAULT_PREFERENCES.consent, ...(stored.consent || {}) };
+      for (const field of Object.values(consent)) field.helper = String(field.helper || "").replace(/retained(?: for)? up to five years[^.]*/i, "retained {{IMAGE_RETENTION}}");
+      const oldPage = stored.consentPage || {};
+      const migratedBody = oldPage.body || [oldPage.introduction, ...Object.values(oldPage.sections || {}).flatMap(section => [section.heading, section.body])].filter(Boolean).join("\n\n");
+      const savedConsentBody = migratedBody || DEFAULT_PREFERENCES.consentPage.body;
+      const consentPage = { body: /\[Company legal name\]|\[Data Protection Officer name/i.test(savedConsentBody) ? DEFAULT_PREFERENCES.consentPage.body : savedConsentBody };
+      const frameRetentionYears = Math.min(20, Math.max(1, Number(stored.frameRetentionYears) || 5));
+      return { ...DEFAULT_PREFERENCES, ...stored, consent, consentPage, frameRetentionYears, retainFramesManually: Boolean(stored.retainFramesManually), roleTabAccess, backup: { ...DEFAULT_PREFERENCES.backup, ...(stored.backup || {}) } };
+    }
     catch { return DEFAULT_PREFERENCES; }
   }
   async function hasRoleTabAccess(role, tab) {
@@ -1304,13 +1302,14 @@ async function start() {
   }
   setInterval(() => void createScheduledBackup(), 60 * 1000).unref();
   app.get("/api/preferences", requireAuth, async (_req, res) => {
-    try { const preferences = await readPreferences(); const consentVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(preferences.consent)).digest("hex").slice(0, 12)}`; return res.json({ ok: true, preferences, consentVersion }); }
+    try { const preferences = await readPreferences(); const consentVersion = makeConsentVersion(preferences); return res.json({ ok: true, preferences, consentVersion }); }
     catch (err) { console.error("Read preferences failed:", err); return res.status(500).json({ok:false,error:"Could not load preferences."}); }
   });
   app.put("/api/preferences", requireAuth, requireTabAccess("preferences"), async (req, res) => {
     const p = req.body?.preferences;
     const consentEntries = p?.consent && typeof p.consent === "object" ? Object.entries(p.consent) : [];
-    if (!p || consentEntries.length === 0 || consentEntries.some(([key, field]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || typeof field?.label !== "string" || !field.label.trim() || field.label.length > 1000 || typeof field.helper !== "string" || field.helper.length > 3000) || !Array.isArray(p.additionalRoles) || !Number.isInteger(Number(p.frameRetentionDays)) || Number(p.frameRetentionDays) < 1 || Number(p.frameRetentionDays) > 3650 || !["daily","weekly","monthly"].includes(p.backup?.frequency) || !["local","cloud"].includes(p.backup?.destination) || (p.backup?.destination === "cloud" && !String(p.backup?.cloudUrl || "").startsWith("https://"))) return res.status(400).json({ok:false,error:"Keep a valid consent field and check the retention, role, and backup settings. Cloud backups require an HTTPS upload endpoint."});
+    const pageBody = p?.consentPage?.body;
+    if (!p || consentEntries.length === 0 || consentEntries.some(([key, field]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || typeof field?.label !== "string" || !field.label.trim() || field.label.length > 1000 || typeof field.helper !== "string" || field.helper.length > 3000) || typeof pageBody !== "string" || !pageBody.trim() || pageBody.length > 12000 || !Number.isInteger(Number(p.frameRetentionYears)) || Number(p.frameRetentionYears) < 1 || Number(p.frameRetentionYears) > 20 || typeof p.retainFramesManually !== "boolean" || !Array.isArray(p.additionalRoles) || !["daily","weekly","monthly"].includes(p.backup?.frequency) || !["local","cloud"].includes(p.backup?.destination) || (p.backup?.destination === "cloud" && !String(p.backup?.cloudUrl || "").startsWith("https://"))) return res.status(400).json({ok:false,error:"Complete the consent text and check the image retention, role, and backup settings. Cloud backups require an HTTPS upload endpoint."});
     try {
       const additionalRoles = [...new Set(p.additionalRoles.map(v=>String(v).trim().toLowerCase()).filter(v=>/^[a-z][a-z0-9_-]{1,24}$/.test(v) && !BASE_USER_ROLES.includes(v)))];
       const grantableTabs = new Set(["food", "participants", "stats", "monitor", "preferences"]);
@@ -1320,9 +1319,9 @@ async function start() {
         tester: (Array.isArray(accessInput.tester) ? accessInput.tester : DEFAULT_PREFERENCES.roleTabAccess.tester).filter(tab=>grantableTabs.has(tab)),
       };
       for (const role of additionalRoles) roleTabAccess[role] = (Array.isArray(accessInput[role]) ? accessInput[role] : []).filter(tab=>grantableTabs.has(tab));
-      const saved = { ...DEFAULT_PREFERENCES, ...p, operatorStatsDefaultApplied: true, consent: Object.fromEntries(consentEntries), roleTabAccess, frameRetentionDays: Number(p.frameRetentionDays), additionalRoles, backup: { ...DEFAULT_PREFERENCES.backup, ...p.backup } };
+      const saved = { ...DEFAULT_PREFERENCES, ...p, operatorStatsDefaultApplied: true, consent: Object.fromEntries(consentEntries), consentPage: { body: pageBody }, roleTabAccess, frameRetentionYears: Number(p.frameRetentionYears), retainFramesManually: p.retainFramesManually, additionalRoles, backup: { ...DEFAULT_PREFERENCES.backup, ...p.backup } };
       await pool.query("INSERT INTO app_settings (setting_key, setting_value) VALUES ('preferences', ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)",[JSON.stringify(saved)]);
-      const consentVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(saved.consent)).digest("hex").slice(0, 12)}`;
+      const consentVersion = makeConsentVersion(saved);
       return res.json({ok:true,preferences:saved,consentVersion});
     } catch (err) { console.error("Save preferences failed:", err); return res.status(500).json({ok:false,error:"Could not save preferences."}); }
   });
@@ -1858,8 +1857,8 @@ async function start() {
   app.get("/api/consent-form", async (_req, res) => {
     try {
       const preferences = await readPreferences();
-      const consentVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(preferences.consent)).digest("hex").slice(0, 12)}`;
-      return res.json({ ok: true, consent: preferences.consent, consentVersion });
+      const consentVersion = makeConsentVersion(preferences);
+      return res.json({ ok: true, consent: preferences.consent, consentPage: preferences.consentPage, retention: { years: preferences.frameRetentionYears, manual: preferences.retainFramesManually }, consentVersion });
     } catch (err) {
       console.error("Read consent form failed:", err);
       return res.status(500).json({ ok: false, error: "Could not load the current consent form." });
@@ -3366,7 +3365,7 @@ async function start() {
         const answers = req.body?.consentAnswers;
         const version = String(req.body?.consentVersion || "");
         testerConsentPreferences = await readPreferences();
-        const expectedVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(testerConsentPreferences.consent)).digest("hex").slice(0, 12)}`;
+        const expectedVersion = makeConsentVersion(testerConsentPreferences);
         const expectedKeys = Object.keys(testerConsentPreferences.consent).sort();
         const answerKeys = answers && typeof answers === "object" ? Object.keys(answers).sort() : [];
         if (version !== expectedVersion || expectedKeys.join("|") !== answerKeys.join("|") || Object.values(answers || {}).some(answer => answer !== true)) {
@@ -3421,14 +3420,14 @@ async function start() {
       const sessionId = Number(result.insertId);
 
       if (req.auth.role === "tester" && normalizedRoomCode && testerConsentPreferences) {
-        const consentVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(testerConsentPreferences.consent)).digest("hex").slice(0, 12)}`;
+        const consentVersion = makeConsentVersion(testerConsentPreferences);
         try {
           await pool.query(
             `INSERT INTO session_consents
               (session_id, user_id, participant_id, device_id, consent_version, consent_copy, consent_answers, health_screening, dietary_restrictions)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
             [sessionId, uId, pId, String(browserKiosk || `tester-${uId}`).slice(0, 128), consentVersion,
-              JSON.stringify(testerConsentPreferences.consent), JSON.stringify(req.body.consentAnswers), JSON.stringify({ legacyRoomConsent: true })],
+              JSON.stringify({ page: testerConsentPreferences.consentPage, checklist: testerConsentPreferences.consent }), JSON.stringify(req.body.consentAnswers), JSON.stringify({ legacyRoomConsent: true })],
           );
         } catch (consentError) {
           await pool.query("DELETE FROM sessions WHERE session_id = ?", [sessionId]);
@@ -3532,7 +3531,7 @@ async function start() {
 
     try {
       const currentPreferences = await readPreferences();
-      const currentConsentVersion = `1.1-${crypto.createHash("sha256").update(JSON.stringify(currentPreferences.consent)).digest("hex").slice(0, 12)}`;
+      const currentConsentVersion = makeConsentVersion(currentPreferences);
       if (consentVersion !== currentConsentVersion) return res.status(409).json({ ok: false, error: "The consent form changed. Refresh and review the updated form before continuing." });
       const [[session]] = await pool.query(
         `SELECT session_id, user_id, participant_id, status, start_time
@@ -3565,7 +3564,7 @@ async function start() {
           session.participant_id == null ? null : Number(session.participant_id),
           deviceId.slice(0, 128),
           consentVersion.slice(0, 32),
-          JSON.stringify(currentPreferences.consent),
+          JSON.stringify({ page: currentPreferences.consentPage, checklist: currentPreferences.consent }),
           JSON.stringify(consentAnswers),
           JSON.stringify({ answers: screening, details: req.body?.ethicsDetails ?? null }),
           dietaryRestrictions,

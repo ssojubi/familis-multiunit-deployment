@@ -42,6 +42,7 @@ _MODEL = None
 _SCALER = None
 _TRAIN_MAE = 1.0
 _HISTORY = defaultdict(lambda: deque(maxlen=15))
+_FRAME_RETENTION_CONFIG = {"loaded_at": 0.0, "years": 5, "manual": False}
 
 
 def _create_db_pool():
@@ -91,6 +92,7 @@ def _ensure_db_schema():
             confidence_score FLOAT,
             hedonic_score FLOAT,
             frame_image_url TEXT NULL,
+            image_expires_at TIMESTAMP NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             INDEX idx_frame_session (session_id),
             INDEX idx_frame_time (timestamp),
@@ -100,6 +102,9 @@ def _ensure_db_schema():
             CONSTRAINT chk_hedonic CHECK (hedonic_score BETWEEN 0 AND 1)
         )
     """)
+    cursor.execute("SHOW COLUMNS FROM frame_logs LIKE 'image_expires_at'")
+    if not cursor.fetchone():
+        cursor.execute("ALTER TABLE frame_logs ADD COLUMN image_expires_at TIMESTAMP NULL")
     conn.commit()
     cursor.close()
     conn.close()
@@ -239,6 +244,19 @@ async def store_frame_result(
     conn = db_pool.get_connection()
     cursor = conn.cursor()
     try:
+        if time.monotonic() - _FRAME_RETENTION_CONFIG["loaded_at"] > 15:
+            try:
+                cursor.execute("SELECT setting_value FROM app_settings WHERE setting_key = 'preferences'")
+                setting_row = cursor.fetchone()
+                preferences = setting_row[0] if setting_row else {}
+                if isinstance(preferences, str):
+                    preferences = json.loads(preferences)
+                years = int(preferences.get("frameRetentionYears", 5)) if isinstance(preferences, dict) else 5
+                manual = bool(preferences.get("retainFramesManually", False)) if isinstance(preferences, dict) else False
+                _FRAME_RETENTION_CONFIG.update(years=max(1, min(20, years)), manual=manual, loaded_at=time.monotonic())
+            except (mysql.connector.Error, ValueError, TypeError, json.JSONDecodeError):
+                # A missing settings row means the five-year default applies.
+                _FRAME_RETENTION_CONFIG.update(years=5, manual=False, loaded_at=time.monotonic())
         cursor.execute(
             """
             INSERT INTO emotion_results
@@ -260,8 +278,8 @@ async def store_frame_result(
         cursor.execute(
             """
             INSERT INTO frame_logs
-            (session_id, timestamp, face_detected, confidence_score, hedonic_score, frame_image_url)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            (session_id, timestamp, face_detected, confidence_score, hedonic_score, frame_image_url, image_expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, IF(%s, NULL, DATE_ADD(%s, INTERVAL %s YEAR)))
             """,
             (
                 int(session_id),
@@ -270,6 +288,9 @@ async def store_frame_result(
                 result.get("confidence"),
                 result.get("hedonic_score"),
                 frame_image_url,
+                _FRAME_RETENTION_CONFIG["manual"],
+                captured_at,
+                _FRAME_RETENTION_CONFIG["years"],
             ),
         )
         conn.commit()
