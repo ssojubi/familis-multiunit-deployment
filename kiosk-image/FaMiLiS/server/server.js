@@ -1451,11 +1451,11 @@ async function start() {
   });
 
   const parseManualDeleteRange = body => {
-    const foodId = Number.parseInt(body?.foodId, 10);
+    const foodId = body?.foodId === "all" ? null : Number(body?.foodId);
     const startDate = String(body?.startDate || "");
     const endDate = String(body?.endDate || "");
     const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
-    if (!Number.isInteger(foodId) || foodId < 1 || !validDate(startDate) || !validDate(endDate) || startDate > endDate) return null;
+    if ((foodId !== null && (!Number.isInteger(foodId) || foodId < 1)) || !validDate(startDate) || !validDate(endDate) || startDate > endDate) return null;
     return { foodId, startDate, endDate };
   };
 
@@ -1478,10 +1478,12 @@ async function start() {
                 COUNT(DISTINCT fl.frame_log_id) AS image_count
          FROM sessions s
          LEFT JOIN frame_logs fl ON fl.session_id = s.session_id AND fl.frame_image_url IS NOT NULL
-         WHERE s.food_id = ? AND DATE(s.start_time) BETWEEN ? AND ?`,
-        [range.foodId, range.startDate, range.endDate],
+         WHERE (? IS NULL OR s.food_id = ?) AND DATE(s.start_time) BETWEEN ? AND ?`,
+        [range.foodId, range.foodId, range.startDate, range.endDate],
       );
-      const [[food]] = await pool.query("SELECT name FROM food_products WHERE food_id = ?", [range.foodId]);
+      const [[food]] = range.foodId === null
+        ? [[{ name: "All foods" }]]
+        : await pool.query("SELECT name FROM food_products WHERE food_id = ?", [range.foodId]);
       if (!food) return res.status(404).json({ ok: false, error: "Food product not found." });
       return res.json({ ok: true, foodName: String(food.name), sessionCount: Number(counts.session_count || 0), imageCount: Number(counts.image_count || 0) });
     } catch (err) {
@@ -1505,10 +1507,10 @@ async function start() {
          FROM frame_logs fl
          INNER JOIN sessions s ON s.session_id = fl.session_id
          INNER JOIN food_products fp ON fp.food_id = s.food_id
-         WHERE s.food_id = ? AND DATE(s.start_time) BETWEEN ? AND ?
+         WHERE (? IS NULL OR s.food_id = ?) AND DATE(s.start_time) BETWEEN ? AND ?
            AND fl.frame_image_url IS NOT NULL
          FOR UPDATE`,
-        [range.foodId, range.startDate, range.endDate],
+        [range.foodId, range.foodId, range.startDate, range.endDate],
       );
       const ids = frames.map(frame => Number(frame.frame_log_id));
       if (ids.length !== expectedImageCount) {
@@ -1562,7 +1564,7 @@ async function start() {
     try {
       const [rows] = await pool.query(
         `SELECT d.recycled_image_id, d.session_id, d.frame_log_id, d.food_id, d.food_name,
-                d.deleted_at,
+                d.deleted_at, fl.timestamp AS captured_at,
                 DATE_ADD(d.deleted_at, INTERVAL 30 DAY) AS purge_at,
                 TIMESTAMPDIFF(DAY, NOW(), DATE_ADD(d.deleted_at, INTERVAL 30 DAY)) AS days_left,
                 (fl.frame_log_id IS NOT NULL) AS can_restore
@@ -1577,6 +1579,7 @@ async function start() {
         frameLogId: Number(row.frame_log_id),
         foodId: Number(row.food_id),
         foodName: String(row.food_name),
+        capturedAt: toIsoOrNull(row.captured_at),
         deletedAt: toIsoOrNull(row.deleted_at),
         purgeAt: toIsoOrNull(row.purge_at),
         daysLeft: Math.max(0, Number(row.days_left || 0)),
@@ -1585,6 +1588,26 @@ async function start() {
     } catch (err) {
       console.error("Load frame recycle bin failed:", err);
       return res.status(500).json({ ok: false, error: "Could not load the recycle bin." });
+    }
+  });
+
+  app.get("/api/preferences/manual-delete/recycle-bin/:imageId/preview", requireAuth, requireTabAccess("preferences"), async (req, res) => {
+    const imageId = Number(req.params.imageId);
+    if (!Number.isInteger(imageId) || imageId < 1) return res.status(400).json({ ok: false, error: "Invalid recycle-bin image." });
+    try {
+      const [[item]] = await pool.query(
+        "SELECT recycle_file_name FROM deleted_frame_images WHERE recycled_image_id = ? AND deleted_at > DATE_SUB(NOW(), INTERVAL 30 DAY)",
+        [imageId],
+      );
+      const filePath = item && recycledFramePath(String(item.recycle_file_name));
+      if (!filePath) return res.status(404).json({ ok: false, error: "Image preview is no longer available." });
+      res.set("Cache-Control", "private, no-store");
+      return res.sendFile(filePath, error => {
+        if (error && !res.headersSent) res.status(error.statusCode === 404 ? 404 : 500).json({ ok: false, error: "Image preview is unavailable." });
+      });
+    } catch (error) {
+      console.error("Preview recycled frame image failed:", error);
+      return res.status(500).json({ ok: false, error: "Could not load the image preview." });
     }
   });
 

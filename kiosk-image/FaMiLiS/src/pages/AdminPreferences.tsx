@@ -120,7 +120,7 @@ export default function AdminPreferences() {
     setValue({ ...value, additionalRoles: value.additionalRoles.filter(item => item !== role), roleTabAccess });
   };
 
-  const dateRange = { foodId: Number(foodId), startDate, endDate };
+  const dateRange = { foodId: foodId === "all" ? "all" : Number(foodId), startDate, endDate };
   const previewImages = async () => {
     setDeleteBusy(true);
     setDeleteMessage("");
@@ -243,7 +243,7 @@ export default function AdminPreferences() {
                       <h3 className="font-semibold text-gray-900">Delete images by food and test date</h3>
                       <p className="mt-1 text-sm text-gray-600">The date range selects sessions by their start date. This removes frame images only; session records and taste-test results stay available. Deleted images can be restored for 30 days.</p>
                       <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.3fr_1fr_1fr_auto] lg:items-end">
-                        <label className="block text-sm font-semibold text-gray-800">Delete<select className={`${inputClass} mt-1`} value={foodId} onChange={event => { setFoodId(event.target.value); setPreview(null); setConfirmDelete(false); }}><option value="">Choose food</option>{foods.map(food => <option key={food.id} value={food.id}>{food.name}</option>)}</select></label>
+                        <label className="block text-sm font-semibold text-gray-800">Delete<select className={`${inputClass} mt-1`} value={foodId} onChange={event => { setFoodId(event.target.value); setPreview(null); setConfirmDelete(false); }}><option value="">Choose food</option><option value="all">All foods</option>{foods.map(food => <option key={food.id} value={food.id}>{food.name}</option>)}</select></label>
                         <label className="block text-sm font-semibold text-gray-800">From<input type="date" className={inputClass} value={startDate} onChange={event => { setStartDate(event.target.value); setPreview(null); setConfirmDelete(false); }} /></label>
                         <label className="block text-sm font-semibold text-gray-800">To<input type="date" className={inputClass} value={endDate} onChange={event => { setEndDate(event.target.value); setPreview(null); setConfirmDelete(false); }} /></label>
                         <button type="button" disabled={!foodId || !startDate || !endDate || deleteBusy} onClick={() => void previewImages()} className="rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-semibold text-gray-800 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50">{deleteBusy ? "Working…" : "Preview"}</button>

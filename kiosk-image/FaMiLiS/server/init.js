@@ -139,6 +139,10 @@ export async function initDb() {
     await addColumnIfMissing(pool, "participants", columnName, definition);
   }
 
+  // CREATE TABLE IF NOT EXISTS does not upgrade existing frame_logs tables.
+  // Deletion and restore both preserve this optional retention timestamp.
+  await addColumnIfMissing(pool, "frame_logs", "image_expires_at", "TIMESTAMP NULL");
+
   await addColumnIfMissing(pool, "sessions", "testing_room_id", "INT NULL");
   // Historical snapshot: never backfill from the account's current assignment.
   await addColumnIfMissing(pool, "sessions", "kiosk_number_snapshot", "INT UNSIGNED NULL");
