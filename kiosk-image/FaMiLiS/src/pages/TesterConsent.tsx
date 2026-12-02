@@ -14,12 +14,7 @@ export default function TesterConsent() {
   const [testerContext] = useState(() =>
     captureTesterContext(location.search),
   );
-  const [consentFields, setConsentFields] = useState<Record<string, { label: string; helper: string }>>({
-    facialRecording: { label: "I understand what this taste test collects", helper: "FaMiLiS collects camera frames during tasting, facial-expression analysis results, your survey answers, and the tester/session details entered for this test. The system does not save a continuous video recording." },
-    dataUsage: { label: "I agree to the stated use of my taste-test data", helper: "The company will use taste-test data to evaluate food products and improve its facial-expression analysis model. Authorized taste-test staff may review individual results and generate reports." },
-    dataStorage: { label: "I understand how long data is kept and who may access it", helper: "Frame images are retained for up to five years from capture and are not automatically deleted when that period ends. Other session records may be retained separately." },
-    participant: { label: "I understand my choices and privacy rights", helper: "Participation is voluntary. You may stop at any time without penalty. Ask the study organizer for the company’s Data Protection Officer or privacy contact to request access or correction, raise a concern, or withdraw consent." },
-  });
+  const [consentFields, setConsentFields] = useState<Record<string, { label: string; helper: string; required?: boolean }>>({});
   const [consentBody, setConsentBody] = useState("");
   const [imageRetention, setImageRetention] = useState({ years: 5, manual: false });
   const [consent, setConsent] = useState<Record<string, boolean>>({});
@@ -28,7 +23,7 @@ export default function TesterConsent() {
 
   const [error, setError] = useState<string | null>(null);
 
-  const allChecked = Object.keys(consentFields).length > 0 && Object.keys(consentFields).every(key => consent[key] === true);
+  const allChecked = Object.keys(consentFields).length > 0 && Object.entries(consentFields).every(([key, field]) => field.required === false || consent[key] === true);
   const retentionText = imageRetention.manual ? "until an operator manually deletes them" : `for up to ${imageRetention.years} years from capture; they are not automatically deleted at expiry`;
   const displayedConsentBody = consentBody.replace(/\{\{IMAGE_RETENTION\}\}/g, retentionText);
 
@@ -41,10 +36,11 @@ export default function TesterConsent() {
       }
       const retention = payload.retention || { years: 5, manual: false };
       const retentionTerm = retention.manual ? "until an operator manually deletes them" : `for up to ${retention.years} years from capture; they are not automatically deleted at expiry`;
-      const serverConsent = payload.consent as Record<string, { label?: unknown; helper?: unknown }>;
+      const serverConsent = payload.consent as Record<string, { label?: unknown; helper?: unknown; required?: unknown }>;
       setConsentFields(Object.fromEntries(Object.entries(serverConsent).map(([key, field]) => [key, {
         label: String(field?.label || ""),
         helper: String(field?.helper || "").replace(/\{\{IMAGE_RETENTION\}\}/g, retentionTerm),
+        required: field?.required !== false,
       }])));
       if (payload.consentPage?.body) setConsentBody(payload.consentPage.body);
       setImageRetention(retention);
@@ -71,7 +67,7 @@ export default function TesterConsent() {
       return;
     }
     localStorage.setItem("familis.consent", JSON.stringify({
-      answers: Object.fromEntries(Object.keys(consentFields).map(key => [key, true])),
+      answers: Object.fromEntries(Object.keys(consentFields).map(key => [key, consent[key] === true])),
       copy: consentFields,
       version: consentVersion,
     }));
@@ -109,8 +105,9 @@ export default function TesterConsent() {
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
             <div className="bg-[#e8174a] px-6 py-4">
               <h1 className="text-white text-xl font-bold">
-                Informed Consent Form
+                DATA PRIVACY NOTICE AND INFORMED CONSENT FORM
               </h1>
+              <p className="mt-1 text-sm italic text-white">Food Taste Testing and Facial Expression Analysis</p>
             </div>
 
             <div className="p-6 space-y-6">
@@ -121,7 +118,7 @@ export default function TesterConsent() {
                 </span>
               </div>
               <div className="space-y-4 text-gray-700 text-sm">
-                <div className="bg-gray-50 p-4 rounded-lg whitespace-pre-line text-gray-600">{displayedConsentBody}</div>
+                <div className="bg-gray-50 p-4 rounded-lg text-gray-700 leading-relaxed">{renderNotice(displayedConsentBody)}</div>
 
                 {/* <div className="flex items-start gap-3 mt-4">
                   <input
@@ -139,7 +136,6 @@ export default function TesterConsent() {
                 </div> */}
 
                 <div className="flex flex-col gap-2 mt-4">
-                  <h3 className="text-sm text-gray-700 font-semibold">Your consent (read each item) *</h3>
                   {!consentLoaded ? <p className="text-xs text-gray-500">Loading current consent fields…</p> : null}
                   <div className="space-y-3">
                     {Object.entries(consentFields).map(([key, field]) => <ConsentRow
@@ -148,6 +144,7 @@ export default function TesterConsent() {
                       onChange={(checked) => setConsent((p) => ({ ...p, [key]: checked }))}
                       label={field.label}
                       helper={field.helper}
+                      required={field.required !== false}
                     />)}
                   </div>
                 </div>
@@ -189,11 +186,13 @@ function ConsentRow({
   onChange,
   label,
   helper,
+  required,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
   helper?: string;
+  required: boolean;
 }) {
   return (
     <label className="flex items-start gap-3 cursor-pointer">
@@ -203,7 +202,31 @@ function ConsentRow({
         onChange={(e) => onChange(e.target.checked)}
         className="mt-0.5 w-4 h-4 accent-[#e8174a]"
       />
-      <span className="text-sm text-gray-600">{label}{helper ? <span className="block pt-1 text-xs text-gray-500">{helper}</span> : null}</span>
+      <span className="text-sm text-gray-600"><span className="mb-1 block font-semibold italic text-gray-800">{helper} {required ? "*" : ""}</span>{label}</span>
     </label>
   );
+}
+
+function renderNotice(markdown: string) {
+  const blocks = markdown.split(/\n\s*\n/).map(block => block.trim()).filter(Boolean);
+  return blocks.map((block, index) => {
+    if (block === "---") return <hr key={index} className="my-3 border-gray-300" />;
+    const heading = block.match(/^(?:(#{2,3})\s+)?(\d+\.\s+.+|ELECTRONIC DECLARATION OF CONSENT)$/);
+    if (heading) return heading[1] === "##" || heading[2].startsWith("ELECTRONIC")
+      ? <h2 key={index} className="my-3 text-base font-bold text-gray-900">{renderInline(heading[2])}</h2>
+      : <h3 key={index} className="my-2 text-sm font-bold text-gray-900">{renderInline(heading[2])}</h3>;
+    if (block.startsWith("- ")) return <ul key={index} className="list-disc space-y-1 pl-5">{block.split("\n").map((line, itemIndex) => <li key={itemIndex}>{renderInline(line.replace(/^-\s+/, ""))}</li>)}</ul>;
+    return <p key={index}>{renderInline(block.replace(/\n/g, " "))}</p>;
+  });
+}
+
+function renderInline(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g).filter(Boolean);
+  return parts.map((part, index) => {
+    const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+    if (link) return <a key={index} href={link[2]} target="_blank" rel="noreferrer" className="text-[#c9143f] underline">{link[1]}</a>;
+    if (part.startsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith("*")) return <em key={index}>{part.slice(1, -1)}</em>;
+    return part;
+  });
 }

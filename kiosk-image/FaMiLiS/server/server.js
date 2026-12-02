@@ -67,13 +67,107 @@ const AUTH_TOKEN_TTL_SECONDS = 12 * 60 * 60;
 const BASE_USER_ROLES = ["admin", "staff", "tester"];
 const DEFAULT_PREFERENCES = {
   consent: {
-    facialRecording: { label: "I understand what this taste test collects", helper: "FaMiLiS collects camera frames during tasting, facial-expression analysis results, your survey answers, and the tester/session details entered for this test. The system does not save a continuous video recording." },
-    dataUsage: { label: "I agree to the stated use of my taste-test data", helper: "The company will use taste-test data to evaluate food products and improve its facial-expression analysis model. Authorized taste-test staff may review individual results; authorized staff may also generate reports containing individual or aggregated results." },
-    dataStorage: { label: "I understand how long data is kept and who may access it", helper: "Frame images are retained {{IMAGE_RETENTION}}. Other session records may be retained separately. Access is limited to authorized personnel supporting or reviewing taste tests." },
-    participant: { label: "I understand my choices and privacy rights", helper: "Participation is voluntary. You may stop at any time without penalty. You may ask the study organizer about access to or correction of your information, raise a privacy concern, or withdraw consent. Contact: ask the study organizer for the company’s Data Protection Officer or privacy contact." },
+    facialRecording: { label: "I agree to facial recording and camera capture for analysis", helper: "Your webcam feed is captured locally during the session for emotion analysis. No video is stored, only individual frames.", required: true },
+    dataUsage: { label: "I agree to the use of session data to improve the company's model", helper: "The company may use your session data to improve its model. Frame images are retained for five years.", required: true },
+    participant: { label: "I confirm I am a willing participant in this study", helper: "Participation is voluntary. You may stop the session at any time.", required: true },
+    dataStorage: { label: "I understand data is stored locally on this lab system", helper: "All data stays on-premises. This is a lab demo, not a clinical or commercial deployment.", required: true },
+    foodTasteTesting: { label: "I have read and understood the Data Privacy Notice and voluntarily consent to the collection, processing, storage, and authorized use of my personal data, including captured facial images, facial expression analysis results, survey responses, and session information, for food taste testing and product evaluation.", helper: "Consent for Food Taste Testing and Product Evaluation (Required)", required: true },
+    aiModelTraining: { label: "I voluntarily consent to the additional use of my captured facial images and relevant taste-test data for training, testing, validating, and improving the Facial Expression Recognition model. I understand that this consent is optional and that declining it will not affect my eligibility to participate in the food taste test.", helper: "Consent for AI Model Training and Improvement (Optional)", required: false },
   },
   consentPage: {
-    body: "Thank you for considering participation in this food taste test. Please read this notice and the consent items below before deciding.\n\nPurpose and use: Company XYZ will use your taste-test feedback to evaluate food products and improve its facial-expression analysis model.\n\nInformation collected: the system processes camera frames captured during tasting, facial-expression analysis results, your survey answers, and tester and session details entered for the test. It does not save a continuous video recording. Facial-expression analysis is automated. Results support product research and are not used by this system alone to make decisions about you.\n\nAccess and sharing: authorized staff facilitating or reviewing taste tests, including relevant Sales, Marketing, and R&D personnel, may view individual results or generate reports. Reports may contain individual or aggregated results.\n\nRetention: frame images are retained for 5 years. Session records and survey responses may have different retention periods.\n\nYour choice and rights: participation is voluntary. You may decline or stop at any time without penalty. Subject to applicable law, you may ask whether your personal information is being processed, request access or correction, object to or withdraw consent, and raise a complaint with the National Privacy Commission.\n\nData controller and contact: the personal information controller is Company XYZ. For privacy questions or requests, contact the assigned administrator.",
+    body: `Company XYZ recognizes and respects your right to privacy. In accordance with Republic Act No. 10173, otherwise known as the Data Privacy Act of 2012, its Implementing Rules and Regulations, and applicable issuances of the National Privacy Commission (NPC), we are committed to protecting your personal data.
+
+Please read and understand the following information before providing your consent.
+
+1. Purpose of Data Collection and Processing
+
+Company XYZ collects and processes your personal data for the following purposes:
+
+- Conducting food taste tests and evaluating food products based on participant feedback and facial expressions.
+- Analyzing consumer preferences and responses to food products.
+- Generating individual and aggregated reports for product research, development, and improvement.
+- Training, testing, validating, and improving the accuracy and performance of the Facial Expression Recognition (FER) model, subject to your separate consent.
+
+Your personal data will not be processed for unrelated purposes without an appropriate lawful basis and, where required, additional consent.
+
+2. Personal Data Collected
+
+During your participation, the system may collect and process the following information:
+
+- Participant identification and profile information, including name, email address, age, gender, and dietary information, where applicable.
+- Facial images or individual camera frames captured during the taste-testing session.
+- Facial expression classifications and automated analysis results.
+- Survey responses, product ratings, and taste-test feedback.
+- Session details, timestamps, and participant identifiers associated with the taste test.
+
+The system captures and processes individual camera frames and does not store a continuous video recording. However, captured facial images may be stored and may contain information that can identify you.
+
+3. Automated Processing and Artificial Intelligence
+
+The system uses an artificial intelligence-based Facial Expression Recognition model to analyze visible facial expressions captured during the taste-testing session.
+
+The results represent model-generated estimates and may not accurately reflect your actual emotions, preferences, or satisfaction. These results are intended to supplement survey responses and other product evaluation methods.
+
+The automated analysis will not serve as the sole basis for decisions that significantly affect your rights, interests, or eligibility.
+
+4. Data Access and Disclosure
+
+Access to your personal data shall be limited to authorized personnel whose responsibilities require such access, including designated system administrators, taste-test facilitators, and relevant Sales, Marketing, and Research and Development (R&D) personnel.
+
+Authorized personnel may access individual or aggregated results and generate reports for the declared purposes.
+
+Personal data shall not be disclosed to unauthorized individuals or organizations. Any necessary disclosure to authorized third-party service providers or government authorities shall be conducted in accordance with applicable data privacy laws and appropriate safeguards.
+
+5. Data Retention and Disposal
+
+All personal data collected, including captured facial images, facial expression analysis results, survey responses, participant information, session records, and consent records, shall be retained for a maximum period of five (5) years from the date of collection, provided that continued retention remains necessary for the declared purposes.
+
+Upon expiration of the retention period, or when the data is no longer necessary, personal data shall be securely deleted, destroyed, or irreversibly anonymized, unless further retention is required or otherwise permitted by law.
+
+6. Data Privacy and Security
+
+Company XYZ shall implement appropriate organizational, physical, and technical security measures to protect your personal data against unauthorized access, disclosure, alteration, loss, misuse, or destruction.
+
+Access to personal data shall be restricted according to authorized roles and legitimate operational requirements.
+
+7. Voluntary Participation and Withdrawal of Consent
+
+Your participation in the taste-testing activity is voluntary. You may refuse to participate or discontinue your participation at any time without penalty.
+
+You may withdraw your consent to the processing of your personal data through the designated system administrator or the available privacy request mechanism.
+
+Withdrawal of consent shall not affect the lawfulness of processing conducted before its withdrawal. Further processing based solely on your consent shall cease, subject to applicable legal requirements.
+
+Declining consent for AI model training and improvement shall not affect your eligibility to participate in the food taste test.
+
+8. Rights of the Data Subject
+
+Under the Data Privacy Act of 2012 and applicable regulations, you have the following rights, subject to applicable legal conditions and limitations:
+
+- Right to be informed – To know how and why your personal data is collected and processed.
+- Right to access – To obtain information regarding your personal data being processed.
+- Right to object – To object to the processing of your personal data.
+- Right to rectification – To request correction of inaccurate or incomplete personal data.
+- Right to erasure or blocking – To request the deletion, blocking, or removal of personal data when legally applicable.
+- Right to data portability – To obtain your personal data in an applicable electronic or structured format.
+- Right to damages – To seek compensation for damages arising from unlawful processing of personal data.
+- *Right to file a complaint* – To lodge a complaint with the National Privacy Commission.
+
+9. Personal Information Controller
+
+Company XYZ serves as the Personal Information Controller (PIC) responsible for the collection, processing, storage, and protection of your personal data.
+
+For privacy-related inquiries, concerns, withdrawal of consent, or requests to exercise your data privacy rights, you may coordinate with the designated system administrator.
+
+You may also contact the National Privacy Commission through its official website at (https://privacy.gov.ph/).
+
+
+
+ELECTRONIC DECLARATION OF CONSENT
+
+By selecting the applicable checkboxes below, you acknowledge that you have read and understood this Data Privacy Notice and Informed Consent Form, including the purposes of data collection, automated facial expression analysis, retention period, and your rights as a data subject.
+
+Your electronic consent shall be recorded by the system as evidence of your voluntary and informed agreement.`,
   },
   additionalRoles: [],
   operatorStatsDefaultApplied: true,
@@ -1244,13 +1338,13 @@ async function start() {
       const roleTabAccess = { ...DEFAULT_PREFERENCES.roleTabAccess, ...(stored.roleTabAccess || {}) };
       if (stored.operatorStatsDefaultApplied !== true) roleTabAccess.staff = [...new Set([...(roleTabAccess.staff || []), "stats"] )];
       for (const role of stored.additionalRoles || []) roleTabAccess[role] ||= [];
-      const legacyConsent = Object.values(stored.consent || {}).some(field => /~?30 days/i.test(`${field?.label || ""} ${field?.helper || ""}`));
-      const consent = legacyConsent ? DEFAULT_PREFERENCES.consent : { ...DEFAULT_PREFERENCES.consent, ...(stored.consent || {}) };
+      const hasCurrentConsent = stored.consent?.foodTasteTesting && stored.consent?.aiModelTraining;
+      const consent = hasCurrentConsent ? { ...DEFAULT_PREFERENCES.consent, ...stored.consent } : DEFAULT_PREFERENCES.consent;
       for (const field of Object.values(consent)) field.helper = String(field.helper || "").replace(/retained(?: for)? up to five years[^.]*/i, "retained {{IMAGE_RETENTION}}");
       const oldPage = stored.consentPage || {};
       const migratedBody = oldPage.body || [oldPage.introduction, ...Object.values(oldPage.sections || {}).flatMap(section => [section.heading, section.body])].filter(Boolean).join("\n\n");
       const savedConsentBody = migratedBody || DEFAULT_PREFERENCES.consentPage.body;
-      const consentPage = { body: /\[Company legal name\]|\[Data Protection Officer name/i.test(savedConsentBody) ? DEFAULT_PREFERENCES.consentPage.body : savedConsentBody };
+      const consentPage = { body: (/^(?:#{1,6}\s*)?1\. Purpose of Data Collection and Processing/m.test(savedConsentBody) ? savedConsentBody : DEFAULT_PREFERENCES.consentPage.body).replace(/^#{1,6}\s+/gm, "") };
       const frameRetentionYears = Math.min(20, Math.max(1, Number(stored.frameRetentionYears) || 5));
       return { ...DEFAULT_PREFERENCES, ...stored, consent, consentPage, frameRetentionYears, retainFramesManually: Boolean(stored.retainFramesManually), roleTabAccess, backup: { ...DEFAULT_PREFERENCES.backup, ...(stored.backup || {}) } };
     }
@@ -1339,7 +1433,7 @@ async function start() {
     const p = req.body?.preferences;
     const consentEntries = p?.consent && typeof p.consent === "object" ? Object.entries(p.consent) : [];
     const pageBody = p?.consentPage?.body;
-    if (!p || consentEntries.length === 0 || consentEntries.some(([key, field]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || typeof field?.label !== "string" || !field.label.trim() || field.label.length > 1000 || typeof field.helper !== "string" || field.helper.length > 3000) || typeof pageBody !== "string" || !pageBody.trim() || pageBody.length > 12000 || !Number.isInteger(Number(p.frameRetentionYears)) || Number(p.frameRetentionYears) < 1 || Number(p.frameRetentionYears) > 20 || typeof p.retainFramesManually !== "boolean" || !Array.isArray(p.additionalRoles) || !["daily","weekly","monthly"].includes(p.backup?.frequency) || !["local","cloud"].includes(p.backup?.destination) || (p.backup?.destination === "cloud" && !String(p.backup?.cloudUrl || "").startsWith("https://"))) return res.status(400).json({ok:false,error:"Complete the consent text and check the image retention, role, and backup settings. Cloud backups require an HTTPS upload endpoint."});
+    if (!p || consentEntries.length === 0 || consentEntries.some(([key, field]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || typeof field?.label !== "string" || !field.label.trim() || field.label.length > 1000 || typeof field.helper !== "string" || field.helper.length > 3000 || (field.required !== undefined && typeof field.required !== "boolean")) || typeof pageBody !== "string" || !pageBody.trim() || pageBody.length > 12000 || !Number.isInteger(Number(p.frameRetentionYears)) || Number(p.frameRetentionYears) < 1 || Number(p.frameRetentionYears) > 20 || typeof p.retainFramesManually !== "boolean" || !Array.isArray(p.additionalRoles) || !["daily","weekly","monthly"].includes(p.backup?.frequency) || !["local","cloud"].includes(p.backup?.destination) || (p.backup?.destination === "cloud" && !String(p.backup?.cloudUrl || "").startsWith("https://"))) return res.status(400).json({ok:false,error:"Complete the consent text and check the image retention, role, and backup settings. Cloud backups require an HTTPS upload endpoint."});
     try {
       const additionalRoles = [...new Set(p.additionalRoles.map(v=>String(v).trim().toLowerCase()).filter(v=>/^[a-z][a-z0-9_-]{1,24}$/.test(v) && !BASE_USER_ROLES.includes(v)))];
       const grantableTabs = new Set(["food", "participants", "stats", "monitor", "preferences"]);
@@ -1349,7 +1443,7 @@ async function start() {
         tester: (Array.isArray(accessInput.tester) ? accessInput.tester : DEFAULT_PREFERENCES.roleTabAccess.tester).filter(tab=>grantableTabs.has(tab)),
       };
       for (const role of additionalRoles) roleTabAccess[role] = (Array.isArray(accessInput[role]) ? accessInput[role] : []).filter(tab=>grantableTabs.has(tab));
-      const saved = { ...DEFAULT_PREFERENCES, ...p, operatorStatsDefaultApplied: true, consent: Object.fromEntries(consentEntries), consentPage: { body: pageBody }, roleTabAccess, frameRetentionYears: Number(p.frameRetentionYears), retainFramesManually: p.retainFramesManually, additionalRoles, backup: { ...DEFAULT_PREFERENCES.backup, ...p.backup } };
+      const saved = { ...DEFAULT_PREFERENCES, ...p, operatorStatsDefaultApplied: true, consent: Object.fromEntries(consentEntries.map(([key, field]) => [key, { ...field, required: field.required !== false }])), consentPage: { body: pageBody }, roleTabAccess, frameRetentionYears: Number(p.frameRetentionYears), retainFramesManually: p.retainFramesManually, additionalRoles, backup: { ...DEFAULT_PREFERENCES.backup, ...p.backup } };
       await pool.query("INSERT INTO app_settings (setting_key, setting_value) VALUES ('preferences', ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)",[JSON.stringify(saved)]);
       const consentVersion = makeConsentVersion(saved);
       return res.json({ok:true,preferences:saved,consentVersion});
@@ -3604,7 +3698,7 @@ async function start() {
         const expectedVersion = makeConsentVersion(testerConsentPreferences);
         const expectedKeys = Object.keys(testerConsentPreferences.consent).sort();
         const answerKeys = answers && typeof answers === "object" ? Object.keys(answers).sort() : [];
-        if (version !== expectedVersion || expectedKeys.join("|") !== answerKeys.join("|") || Object.values(answers || {}).some(answer => answer !== true)) {
+        if (version !== expectedVersion || expectedKeys.join("|") !== answerKeys.join("|") || Object.entries(answers || {}).some(([key, answer]) => typeof answer !== "boolean" || (testerConsentPreferences.consent[key]?.required !== false && answer !== true))) {
           return res.status(409).json({ ok: false, error: "Please review and accept the current consent form before starting your session." });
         }
       }
@@ -3753,11 +3847,14 @@ async function start() {
     const consentAnswers = req.body?.consent;
     const screening = req.body?.ethics;
     const dietaryRestrictions = String(req.body?.dietaryRestrictions ?? "").trim() || null;
-    const requiredConsent = consentAnswers && typeof consentAnswers === "object" ? Object.values(consentAnswers) : [];
+    const requiredConsent = consentAnswers && typeof consentAnswers === "object" ? Object.entries(consentAnswers) : [];
     const requiredScreening = ["foodAllergies", "intolerances", "medicalDietary", "religiousCultural", "healthToday", "recentFoodMedication"];
+    let consentPreferences;
+    try { consentPreferences = await readPreferences(); }
+    catch { return res.status(500).json({ ok: false, error: "Could not verify the current consent form." }); }
 
     if (!Number.isFinite(sessionId) || !deviceId || !consentVersion || req.body?.facialRecording !== true ||
-        !consentAnswers || requiredConsent.length === 0 || requiredConsent.some((answer) => answer !== true) ||
+        !consentAnswers || requiredConsent.length !== Object.keys(consentPreferences.consent).length || requiredConsent.some(([key, answer]) => typeof answer !== "boolean" || (consentPreferences.consent[key]?.required !== false && answer !== true)) ||
         !screening || requiredScreening.some((key) => typeof screening[key] !== "boolean")) {
       return res.status(400).json({ ok: false, error: "Complete all consent and health screening questions before continuing." });
     }
@@ -3766,7 +3863,7 @@ async function start() {
     }
 
     try {
-      const currentPreferences = await readPreferences();
+      const currentPreferences = consentPreferences;
       const currentConsentVersion = makeConsentVersion(currentPreferences);
       if (consentVersion !== currentConsentVersion) return res.status(409).json({ ok: false, error: "The consent form changed. Refresh and review the updated form before continuing." });
       const [[session]] = await pool.query(

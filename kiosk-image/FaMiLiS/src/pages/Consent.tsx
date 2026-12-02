@@ -36,7 +36,7 @@ const CONSENT_ITEMS = [
     helper: "All data stays on-premises. This is a lab demo, not a clinical or commercial deployment.",
   },
 ];
-type ConsentCopyItem = { key: string; label: string; helper: string };
+type ConsentCopyItem = { key: string; label: string; helper: string; required?: boolean };
 
 const ETHICS_ITEMS = [
   {
@@ -279,7 +279,9 @@ export default function Consent() {
 
   const consentCount = consentCopy.filter(item => consent[item.key] === true).length;
   const consentTotal = consentCopy.length;
-  const allConsentChecked = consentCount === consentTotal;
+  const requiredConsentTotal = consentCopy.filter(item => item.required !== false).length;
+  const requiredConsentChecked = consentCopy.filter(item => item.required !== false && consent[item.key] === true).length;
+  const allConsentChecked = requiredConsentChecked === requiredConsentTotal;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -288,7 +290,7 @@ export default function Consent() {
       if (typeof payload?.consentVersion === "string") setConsentVersion(payload.consentVersion);
       if (payload?.preferences?.backup?.destination === "cloud") setBackupDestination("cloud");
       if (payload?.ok && configured && typeof configured === "object") {
-        const items = Object.entries(configured as Record<string, { label?: string; helper?: string }>).map(([key, copy]) => ({ key, label: copy.label || "", helper: copy.helper || "" }));
+        const items = Object.entries(configured as Record<string, { label?: string; helper?: string; required?: boolean }>).map(([key, copy]) => ({ key, label: copy.label || "", helper: copy.helper || "", required: copy.required !== false }));
         setConsentCopy(items);
         setConsent(Object.fromEntries(items.map(item => [item.key, false])));
       }
@@ -326,7 +328,7 @@ export default function Consent() {
           facialRecording: true,
           consent: { ...consent },
           consentVersion,
-          consentCopy: Object.fromEntries(consentCopy.map(item => [item.key, { label: item.label, helper: item.helper }])),
+          consentCopy: Object.fromEntries(consentCopy.map(item => [item.key, { label: item.label, helper: item.helper, required: item.required !== false }])),
           ethics: { ...ethicsAnswers, ...ethicsDetailPayload },
           ethicsDetails: dietaryRestrictions,
           dietaryRestrictions,
@@ -425,7 +427,7 @@ export default function Consent() {
                   </span>
                 </div>
                 <p className="text-[11px] text-gray-500 mb-4">
-                  All items must be acknowledged before the session can begin.
+                  Required items must be acknowledged. Optional items may be left unchecked.
                 </p>
 
                 <div className="mb-4 p-3 bg-[#fde8ed] rounded-lg border border-[#e8174a]/20">
@@ -446,6 +448,7 @@ export default function Consent() {
                       onChange={(checked) => setConsent((p) => ({ ...p, [item.key]: checked }))}
                       label={item.label}
                       helper={item.helper}
+                      required={item.required !== false}
                     />
                   ))}
                 </div>
@@ -508,11 +511,13 @@ function ConsentRow({
   onChange,
   label,
   helper,
+  required = true,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
   helper?: string;
+  required?: boolean;
 }) {
   return (
     <label
@@ -541,10 +546,10 @@ function ConsentRow({
         </div>
       </div>
       <div className="min-w-0">
+        {helper && <span className="text-xs font-semibold italic text-gray-700 block">{helper} {required ? "*" : "(optional)"}</span>}
         <span className={`text-sm font-medium block ${checked ? "text-gray-900" : "text-gray-700"}`}>
           {label}
         </span>
-        {helper && <span className="text-[11px] text-gray-500 block mt-0.5 leading-relaxed">{helper}</span>}
       </div>
     </label>
   );
