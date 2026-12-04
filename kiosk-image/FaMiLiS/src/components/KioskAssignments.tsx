@@ -14,8 +14,22 @@ export default function KioskAssignments({ kiosks, onChanged }: { kiosks: Regist
   const [number, setNumber] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  async function run(action: string) {
-    if (action === "add" && (!Number.isInteger(Number(number)) || Number(number) < 1 || Number(number) > 30)) { setNotice("This system can only handle 30 kiosks. Use kiosk IDs 001–030."); return; }
+  const [pendingWarning, setPendingWarning] = useState(false);
+  const [dontShowAgain, setDontShowAgain] = useState(false);
+  const [skipWarning, setSkipWarning] = useState(() => {
+    try { return localStorage.getItem("familis.kioskCapacityWarningDismissed") === "true"; }
+    catch { return false; }
+  });
+  const validNumber = Number.isInteger(Number(number)) && Number(number) >= 1 && Number(number) <= 60;
+  async function run(action: string, confirmed = false) {
+    if (busy) return;
+    if (action === "add" && !validNumber) { setNotice("Enter a whole-number kiosk ID from 001 to 060."); return; }
+    if (action === "add" && Number(number) > 30 && !skipWarning && !confirmed) {
+      setDontShowAgain(false);
+      setPendingWarning(true);
+      return;
+    }
+    setPendingWarning(false);
     setBusy(true); setNotice("");
     try {
       if (action === "add") {
@@ -33,10 +47,28 @@ export default function KioskAssignments({ kiosks, onChanged }: { kiosks: Regist
       <button disabled={busy} onClick={() => void run("disable-all")} className="rounded border border-red-200 px-4 py-2 text-sm font-semibold text-red-700 disabled:opacity-40">Disable All Kiosks</button>
       <button disabled={busy} onClick={() => void run("unbind-all")} className="rounded border px-4 py-2 text-sm font-semibold disabled:opacity-40">Unbind all users</button>
       <form className="flex flex-wrap items-center gap-2" onSubmit={event => { event.preventDefault(); void run("add"); }}>
-        <input aria-label="New kiosk number" type="number" min="1" max="30" required value={number} onChange={event => { setNumber(event.target.value); setNotice(Number(event.target.value) > 30 ? "This system can only handle 30 kiosks. Use kiosk IDs 001–030." : ""); }} placeholder="Enter kiosk number (001–030)" className="w-72 max-w-full rounded border px-3 py-2 text-sm" />
-        <button disabled={busy || kiosks.some(k => k.number === Number(number))} className="rounded bg-gray-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40">Add kiosk</button>
+        <input aria-label="New kiosk number" type="number" min="1" max="60" step="1" disabled={busy || pendingWarning} required value={number} onChange={event => { setNumber(event.target.value); setNotice(event.target.value !== "" && (!Number.isInteger(Number(event.target.value)) || Number(event.target.value) < 1 || Number(event.target.value) > 60) ? "Enter a whole-number kiosk ID from 001 to 060." : ""); }} placeholder="Enter kiosk number (001–060)" className="w-72 max-w-full rounded border px-3 py-2 text-sm" />
+        <button disabled={busy || pendingWarning || !validNumber || kiosks.some(k => k.number === Number(number))} className="rounded bg-gray-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40">Add kiosk</button>
       </form>
     </div>
+    {pendingWarning && <div role="alertdialog" aria-labelledby="kiosk-capacity-title" aria-describedby="kiosk-capacity-description" className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4">
+      <h3 id="kiosk-capacity-title" className="font-semibold text-amber-900">Additional kiosk warning</h3>
+      <p id="kiosk-capacity-description" className="mt-2 text-sm text-gray-700">Using more than 30 kiosks at the same time may affect system performance. Do you want to continue adding this kiosk?</p>
+      <label className="mt-3 flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={dontShowAgain} onChange={event => setDontShowAgain(event.target.checked)} />
+        Don’t show me again
+      </label>
+      <div className="mt-4 flex justify-end gap-3">
+        <button type="button" onClick={() => setPendingWarning(false)} className="rounded border bg-white px-3 py-2 text-sm font-semibold">Cancel</button>
+        <button type="button" disabled={busy} onClick={() => {
+          if (dontShowAgain) {
+            setSkipWarning(true);
+            try { localStorage.setItem("familis.kioskCapacityWarningDismissed", "true"); } catch { /* Keep the preference for this session if storage is unavailable. */ }
+          }
+          void run("add", true);
+        }} className="rounded bg-gray-900 px-3 py-2 text-sm font-semibold text-white disabled:opacity-40">Continue</button>
+      </div>
+    </div>}
     {notice && <p role="status" className="mt-3 text-sm text-gray-700">{notice}</p>}
   </section>;
 }

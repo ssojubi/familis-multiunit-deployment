@@ -1212,8 +1212,8 @@ async function start() {
   app.patch("/api/kiosk-assignments/:number", requireAuth, requireTabAccess("monitor"), async (req, res) => {
     const number = Number(req.params.number);
     const { userId, enabled } = req.body ?? {};
-    if (number > 30) return res.status(400).json({ ok: false, error: "This system can only handle 30 kiosks. Use kiosk IDs 001–030." });
-    if (!Number.isInteger(number) || number < 1 || number > 30 ||
+    if (number > 60) return res.status(400).json({ ok: false, error: "Enter a whole-number kiosk ID from 001 to 060." });
+    if (!Number.isInteger(number) || number < 1 || number > 60 ||
         (enabled !== undefined && typeof enabled !== "boolean") ||
         (enabled === undefined && userId !== null && (!Number.isInteger(userId) || userId < 1))) {
       return res.status(400).json({ ok: false, error: "Provide a valid kiosk and taster or enabled state." });
@@ -1233,7 +1233,7 @@ async function start() {
 
   app.delete("/api/kiosk-assignments/:number", requireAuth, requireTabAccess("monitor"), async (req, res) => {
     const number = Number(req.params.number);
-    if (!Number.isInteger(number) || number < 1 || number > 30) return res.status(400).json({ ok: false, error: "Use kiosk IDs 001–030." });
+    if (!Number.isInteger(number) || number < 1 || number > 60) return res.status(400).json({ ok: false, error: "Use kiosk IDs 001–060." });
     try {
       const result = await mutateKiosk(pool, { number, remove: true });
       invalidateAccessCache();
@@ -1293,7 +1293,7 @@ async function start() {
 
   app.patch("/api/users/:userId/kiosk-number", requireAuth, requireTabAccess("monitor"), async (req, res) => {
     const number = req.body?.kioskNumber;
-    if (number !== null && (!Number.isInteger(number) || number < 1 || number > 30)) return res.status(400).json({ ok: false, error: "This system can only handle 30 kiosks. Use kiosk IDs 001–030." });
+    if (number !== null && (!Number.isInteger(number) || number < 1 || number > 60)) return res.status(400).json({ ok: false, error: "Enter a whole-number kiosk ID from 001 to 060." });
     try {
       const result = await mutateKiosk(pool, { userId: Number(req.params.userId), number });
       await publishKioskAccess(result.affected);

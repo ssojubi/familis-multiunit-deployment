@@ -42,7 +42,7 @@ const taster = (id, number = null) => ({ user_id: id, role: 'tester', is_active:
 test('kiosk binding rejects malformed numbers before touching the database', async () => {
   const db = database([taster(7)]);
   const handler = route('patch', '/api/users/:userId/kiosk-number', db);
-  for (const value of [undefined, 0, -1, 1.5, '001', 31, 1000000]) {
+  for (const value of [undefined, 0, -1, 1.5, '001', 61, 1000000]) {
     const res = response();
     await handler({ params: { userId: 7 }, body: { kioskNumber: value } }, res);
     assert.equal(res.code, 400);
@@ -256,11 +256,11 @@ test('existing operators automatically receive statistics access even with older
   assert.equal(await context.canAccessTabs('staff', ['users']), false);
 });
 
-test('assignment and automatic allocation cannot exceed kiosk 030', async () => {
+test('assignment and automatic allocation cannot exceed kiosk 060', async () => {
   const db = database([taster(7)]);
-  await assert.rejects(mutateKiosk(db, { number: 31, userId: 7 }), /only handle 30 kiosks/);
-  const full = database([...Array.from({ length: 30 }, (_, index) => taster(index + 1, index + 1)), taster(99)]);
-  await assert.rejects(mutateKiosk(full, { userId: 99, auto: true }), /only handle 30 kiosks/);
+  await assert.rejects(mutateKiosk(db, { number: 61, userId: 7 }), /whole-number kiosk ID from 001 to 060/);
+  const full = database([...Array.from({ length: 60 }, (_, index) => taster(index + 1, index + 1)), taster(99)]);
+  await assert.rejects(mutateKiosk(full, { userId: 99, auto: true }), /whole-number kiosk ID from 001 to 060/);
   assert.ok(!full.events.includes('commit'));
 });
 
@@ -437,4 +437,31 @@ test('camera toggle preserves the active session and notifies the taster', async
     assert.equal(res.body.endedSessions, 0);
     assert.equal(events.at(-1).data.cameraEnabled, cameraEnabled);
   }
+});
+
+test('kiosk assignment accepts the extended range and rejects invalid IDs', async () => {
+  for (const number of [1, 30, 31, 60]) {
+    const db = database([taster(7)]);
+    assert.equal((await mutateKiosk(db, { number, userId: 7 })).kioskNumber, number);
+  }
+  for (const number of [-1, 0, 61, 100, 1.5, NaN, Infinity]) {
+    const db = database([taster(7)]);
+    await assert.rejects(mutateKiosk(db, { number, userId: 7 }), /whole-number kiosk ID from 001 to 060/);
+  }
+});
+
+test('manually added kiosks start disabled without changing existing kiosk states', async () => {
+  for (const number of [1, 31, 60]) {
+    const db = database([]);
+    const handler = route('patch', '/api/kiosk-assignments/:number', db);
+    const res = response();
+    await handler({ params: { number: String(number) }, body: { userId: null } }, res);
+    assert.equal(res.code, 200);
+    const insert = db.events.find(e => e.sql?.startsWith('INSERT IGNORE INTO kiosk_assignments'));
+    assert.deepEqual(insert.params, [number, 0]);
+    assert.ok(!db.events.some(e => e.sql?.startsWith('UPDATE kiosk_assignments')));
+  }
+  const db = database([], [{ kiosk_number: 31, enabled: 1 }]);
+  await mutateKiosk(db, { number: 31, userId: null });
+  assert.ok(!db.events.some(e => e.sql?.startsWith('UPDATE kiosk_assignments')));
 });

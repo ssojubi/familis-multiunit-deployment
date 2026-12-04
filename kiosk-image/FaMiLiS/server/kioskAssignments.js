@@ -17,7 +17,7 @@ export async function mutateKiosk(pool, { number, userId, enabled, auto = false,
         while (unavailable.has(number)) number++;
       }
     }
-    if (number != null && (!Number.isInteger(number) || number < 1 || number > 30)) fail('This system can only handle 30 kiosks. Use kiosk IDs 001–030.');
+    if (number != null && (!Number.isInteger(number) || number < 1 || number > 60)) fail('Enter a whole-number kiosk ID from 001 to 060.');
     const kiosk = kiosks.find(k => Number(k.kiosk_number) === number);
     const owner = users.find(u => u.kiosk_number != null && Number(u.kiosk_number) === number);
     if (remove) {
@@ -33,7 +33,8 @@ export async function mutateKiosk(pool, { number, userId, enabled, auto = false,
         if (kiosk && !kiosk.enabled) fail('This kiosk is disabled. Re-enable it before assigning a taster.');
         if (owner && Number(owner.user_id) !== Number(userId)) fail('This kiosk is already bound to another account. Select No user first.');
       }
-      await connection.query('INSERT IGNORE INTO kiosk_assignments (kiosk_number) VALUES (?)', [number]);
+      // Manually added kiosks start off; assigning a taster retains the allocation flow.
+      await connection.query('INSERT IGNORE INTO kiosk_assignments (kiosk_number, enabled) VALUES (?, ?)', [number, user && !releaseUser ? 1 : 0]);
       if (enabled !== undefined) await connection.query('UPDATE kiosk_assignments SET enabled = ? WHERE kiosk_number = ?', [enabled ? 1 : 0, number]);
     }
     const affected = new Set();
